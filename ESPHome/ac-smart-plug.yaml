@@ -1,0 +1,597 @@
+# AC - Smart Plug | SmartPad EM32, ESP32-C3, BL0937
+# Based on Smartpadza Device_Configs v1.0.3. No external package required.
+# Keep api_key, wifi_ssid, wifi_password and ap_password in secrets.yaml.
+# Normal native OTA requires encryption. A deliberate 10-second hold and release
+# opens an unsecured recovery portal for up to five minutes. Stay with the plug.
+# Use a trusted, device-specific firmware.ota.bin. Never use a factory image.
+# This does not erase preferences or install the original manufacturer's firmware.
+
+substitutions:
+  name: "ac-smart-plug"
+  friendly_name: "AC - Smart Plug"
+  sel_pin: GPIO5
+  cf_pin: GPIO7
+  cf1_pin: GPIO3
+  button_pin: GPIO20
+  relay_pin: GPIO4
+  led_pin: GPIO1
+  link_led_pin: GPIO6
+  voltage_divider: "1518.4"
+  current_resistor: "0.000948"
+  current_multiply: "0.868"
+  hide_energy_sensor: "false"
+  default_power_mode: "2"  # Restore previous state
+  default_min_watts: "3.0"
+  sensor_update_interval: 2s
+  timezone: "Africa/Johannesburg"
+
+esp32:
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  variant: ESP32C3
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+
+esphome:
+  name: "${name}"
+  friendly_name: "${friendly_name}"
+  name_add_mac_suffix: false
+  min_version: 2026.12.0
+  comment: "smartpad esp32-c3 smart plug"
+  project:
+    name: "SmartPad.Energy Metering Smart Plug ESP32"
+    version: "v1.0.3"
+  on_boot:
+    # Restore preferences at 810, decide the relay state at 805, then set up GPIO at 800.
+    # An overload trip stays off across boots until the outlet is turned on explicitly.
+    - priority: 805
+      then:
+        - lambda: |-
+            const int mode = id(restore_mode);
+            const int saved = id(relay_memory);
+            if (saved == 2 || mode == 0 || (mode == 2 && saved == 0)) {
+              id(relay).set_restore_mode(switch_::SWITCH_ALWAYS_OFF);
+            } else if (mode == 1 || (mode == 2 && saved == 1)) {
+              id(relay).set_restore_mode(switch_::SWITCH_ALWAYS_ON);
+            }
+    - priority: 790
+      then:
+        - lambda: |-
+            const int mode = id(restore_mode);
+            if (mode >= 0 && mode <= 2) id(power_mode).publish_state(static_cast<size_t>(mode));
+            id(trip_counter).publish_state(id(overload_count));
+
+select:
+  - platform: template
+    name: "Power On State"
+    id: power_mode
+    icon: mdi:electric-switch
+    optimistic: true
+    initial_option: "Restore Previous State"
+    options:
+      - "Always Off"
+      - "Always On"
+      - "Restore Previous State"
+    # Only a user selection updates the preference. Boot-time publication must not overwrite it.
+    set_action:
+      - lambda: |-
+          id(restore_mode) = (x == "Always Off") ? 0 : (x == "Always On" ? 1 : 2);
+
+globals:
+  # Only in RAM. No recovery flag survives a restart.
+  - id: normal_hotspot
+    type: wifi::WiFiAP
+  - id: previous_network
+    type: wifi::WiFiAP
+  - id: restore_mode
+    type: int
+    restore_value: true
+    initial_value: "${default_power_mode}"
+    setup_priority: 810
+  - id: relay_memory
+    type: int
+    restore_value: true
+    initial_value: "-1"  # New installation -1, off 0, on 1, tripped 2
+    setup_priority: 810
+  - id: overload_count
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+    setup_priority: 810
+  - id: previous_over_limit
+    type: bool
+    initial_value: "false"
+  - id: leds_enabled
+    type: bool
+    initial_value: "false"
+  - id: status_led_requested
+    type: bool
+    initial_value: "false"
+  - id: current_multiply
+    type: float
+    restore_value: true
+    initial_value: ${current_multiply}
+    setup_priority: 810
+
+preferences:
+  flash_write_interval: 5min
+
+logger:
+  level: INFO
+  baud_rate: 0
+
+debug:
+  update_interval: 60s
+
+api:
+  encryption:
+    key: !secret api_key
+
+ota:
+  - platform: esphome
+    encryption: {}  # Inherit the API key and require encrypted native OTA.
+
+wifi:
+  id: plug_wifi
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  fast_connect: false
+  domain: ".local"
+  output_power: 8.5dB
+  ap:
+    password: !secret ap_password
+
+network:
+  enable_ipv6: false
+
+mdns:
+  disabled: false
+
+captive_portal:
+
+# Optional local interface. Set web_username and web_password before enabling.
+# web_server:
+#   port: 80
+#   version: 2
+#   ota: false
+#   auth:
+#     type: digest
+#     username: !secret web_username
+#     password: !secret web_password
+
+improv_ble:
+  id: plug_improv
+  authorizer: relay_button
+  status_indicator: output_status_led
+
+light:
+  platform: status_led
+  id: status
+  output: output_status_led
+
+output:
+  - platform: template
+    id: output_status_led
+    type: binary
+    write_action:
+      - lambda: |-
+          id(status_led_requested) = state;
+          if (id(leds_enabled)) id(status_pin_output).set_state(state);
+
+  - platform: gpio
+    id: status_pin_output
+    pin:
+      number: ${link_led_pin}
+      inverted: true
+
+  - platform: gpio
+    id: relay_pin_output
+    pin:
+      number: ${led_pin}
+      inverted: true
+
+switch:
+  - platform: gpio
+    pin: ${relay_pin}
+    id: relay
+    name: "Switch"
+    device_class: outlet
+    restore_mode: RESTORE_DEFAULT_ON
+    on_state:
+      - lambda: |-
+          id(previous_over_limit) = false;
+          if (x || id(relay_memory) != 2) id(relay_memory) = x ? 1 : 0;
+          if (id(leds_enabled)) id(relay_pin_output).set_state(x);
+
+  # This switch controls indicators only. Never write to the relay here.
+  - platform: template
+    id: night_mode
+    name: "Night Mode"
+    icon: mdi:weather-night
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_state:
+      - lambda: |-
+          id(leds_enabled) = !x;
+          id(status_pin_output).set_state(!x && id(status_led_requested));
+          id(relay_pin_output).set_state(!x && id(relay).state);
+
+number:
+  - platform: template
+    name: "Overload Limit"
+    id: overload_limit
+    entity_category: config
+    unit_of_measurement: A
+    icon: mdi:current-ac
+    mode: box
+    optimistic: true
+    restore_value: true
+    min_value: 0.1
+    max_value: 16
+    step: 0.1
+    initial_value: 16
+    on_value:
+      - lambda: 'id(previous_over_limit) = false;'
+
+  - platform: template
+    name: "Minimum Power"
+    id: minimum_power
+    entity_category: config
+    unit_of_measurement: W
+    icon: mdi:flash-outline
+    mode: box
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 20
+    step: 0.1
+    initial_value: ${default_min_watts}
+
+  # Original SmartPad calibration controls. Restore before the meter starts.
+  # Restart after editing the divider or resistor so pulse counters are initialized once.
+  - platform: template
+    setup_priority: 800
+    id: voltage_divider_number
+    name: "Voltage Divider"
+    optimistic: true
+    min_value: 1
+    max_value: 4000
+    step: 1
+    unit_of_measurement: ohms
+    initial_value: ${voltage_divider}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(power_sensor).set_voltage_divider(x);
+
+  - platform: template
+    setup_priority: 800
+    id: current_resistor_number
+    name: "Current Resistor"
+    optimistic: true
+    min_value: 0
+    max_value: 0.01
+    step: 0.0001
+    unit_of_measurement: ohms
+    initial_value: ${current_resistor}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            if (x > 0.0f) id(power_sensor).set_current_resistor(x);
+
+  # Current scale factor
+  - platform: template
+    setup_priority: 800
+    name: "Current Multiplier"
+    id: current_multiply_number
+    optimistic: true
+    min_value: 0.1
+    max_value: 5.0
+    step: 0.1
+    initial_value: ${current_multiply}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(current_multiply) = x;
+
+sensor:
+  - platform: hlw8012
+    id: power_sensor
+    setup_priority: 750
+    model: BL0937
+    sel_pin:
+      number: ${sel_pin}
+      inverted: true
+    cf_pin: ${cf_pin}
+    cf1_pin: ${cf1_pin}
+    update_interval: ${sensor_update_interval}
+    change_mode_every: 4
+    initial_mode: CURRENT
+    current_resistor: ${current_resistor}
+    voltage_divider: ${voltage_divider}
+    voltage:
+      name: "Voltage"
+      id: voltage_id
+      icon: mdi:sine-wave
+    current:
+      name: "Current"
+      id: current_id
+      filters:
+        - multiply: !lambda 'return id(current_multiply);'
+      # Require two consecutive over-limit current samples. Voltage shares the CF1 pin,
+      # so the time between samples varies. This is not a substitute for a circuit breaker.
+      on_value:
+        - if:
+            condition:
+              lambda: |-
+                const float limit = id(overload_limit).state;
+                const bool high = id(relay).state && std::isfinite(x) && x > limit;
+                const bool trip = high && id(previous_over_limit);
+                id(previous_over_limit) = high;
+                return trip;
+            then:
+              - switch.turn_off: relay
+              - lambda: |-
+                  id(relay_memory) = 2;
+                  ++id(overload_count);
+                  id(trip_counter).publish_state(id(overload_count));
+                  ESP_LOGW("overload", "Outlet switched off at %.2f A", x);
+                  // Save a trip immediately instead of waiting for the routine flash interval.
+                  relay_memory->update();
+                  overload_count->update();
+                  if (!global_preferences->sync()) ESP_LOGW("overload", "Trip could not be saved");
+    power:
+      name: "Power"
+      id: power_id
+      icon: mdi:power
+      filters:
+        - lambda: 'return x < id(minimum_power).state ? 0.0f : x;'
+    energy:
+      name: "Energy"
+      id: energy
+      icon: mdi:lightning-bolt
+      unit_of_measurement: kWh
+      disabled_by_default: ${hide_energy_sensor}
+      filters:
+        - throttle: ${sensor_update_interval}
+        # Multiplication factor from W to kW is 0.001
+        - multiply: 0.001
+
+  - platform: uptime
+    name: "Uptime Sensor"
+    id: uptime_sensor
+    update_interval: 60s
+    entity_category: diagnostic
+    internal: true
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    id: wifi_signal_db
+    update_interval: 60s
+    entity_category: diagnostic
+
+  - platform: template
+    name: "Overload Trips"
+    id: trip_counter
+    entity_category: diagnostic
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    update_interval: never
+
+  # Keep the existing entity name for stored energy and Home Assistant history.
+  - platform: total_daily_energy
+    name: "Total Energy"
+    id: daily_energy_sum
+    time_id: plug_time
+    power_id: power_id
+    restore: true
+    filters:
+      - multiply: 0.001
+    unit_of_measurement: kWh
+    icon: mdi:calendar-clock
+    accuracy_decimals: 3
+
+  # Common display name. Use only one of these two readings in the Energy dashboard.
+  - platform: copy
+    source_id: daily_energy_sum
+    name: "Today's Energy"
+    unit_of_measurement: kWh
+    device_class: energy
+    state_class: total_increasing
+    accuracy_decimals: 3
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+      entity_category: diagnostic
+
+  - platform: wifi_info
+#     ip_address:
+#       name: "IP Address"
+#       id: wifi_ip_address
+#       icon: mdi:ip-network
+#       entity_category: diagnostic
+#     ssid:
+#       name: "Connected SSID"
+#       id: wifi_connected_ssid
+#       icon: mdi:wifi-strength-2
+#       entity_category: diagnostic
+    mac_address:
+      name: "Mac Address"
+      id: wifi_mac_address
+      icon: mdi:network-pos
+      entity_category: diagnostic
+
+
+  # Optional last restart timestamp. Also enable on_time_sync below.
+#   - platform: template
+#     name: "Last Restart"
+#     id: device_last_restart
+#     icon: mdi:clock
+#     entity_category: diagnostic
+
+  # Formatted uptime
+  - platform: template
+    name: "Uptime"
+    id: device_uptime
+    entity_category: diagnostic
+    lambda: |-
+      if (!std::isfinite(id(uptime_sensor).state)) return {"Starting up"};
+      int seconds = static_cast<int>(id(uptime_sensor).state);
+      int days = seconds / 86400;
+      seconds %= 86400;
+      int hours = seconds / 3600;
+      seconds %= 3600;
+      int minutes = seconds / 60;
+      seconds %= 60;
+
+      if (days > 3650) {
+        return {"Starting up"};
+      } else if (days > 0) {
+        return {str_sprintf("%dd %dh %dm %ds", days, hours, minutes, seconds)};
+      } else if (hours > 0) {
+        return {str_sprintf("%dh %dm %ds", hours, minutes, seconds)};
+      } else if (minutes > 0) {
+        return {str_sprintf("%dm %ds", minutes, seconds)};
+      } else {
+        return {str_sprintf("%ds", seconds)};
+      }
+    icon: mdi:clock-start
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: ${button_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+    id: "relay_button"
+    name: "Power Button"
+    disabled_by_default: true
+    filters:
+      - delayed_on_off: 50ms
+    on_multi_click:
+      # Act on release so a long press cannot toggle the load first.
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 200ms
+        then:
+          - switch.toggle: relay
+      - timing:
+          - ON for at least 10s
+          - OFF for at least 200ms
+        then:
+          - if:
+              condition:
+                lambda: 'return !ota::UpdateLock::any_held();'
+              then:
+                - script.execute: recovery_window
+
+# Physical access only. A routine Wi-Fi outage still uses the protected fallback.
+# If the previously selected station is unknown, expiry requires a normal reboot.
+script:
+  - id: recovery_window
+    mode: single
+    then:
+      - lambda: |-
+          auto *radio = id(plug_wifi);
+          id(normal_hotspot) = radio->get_ap();
+          id(previous_network) = radio->get_sta();
+          radio->disable();
+          radio->clear_sta();
+          wifi::WiFiAP temporary;
+          temporary.set_ssid("${name}-recovery");
+          temporary.set_password("");
+          radio->set_ap(temporary);
+          radio->set_ap_timeout(1000);
+          radio->enable();
+          // enable() can reload a network saved by the captive portal. A scan
+          // would reconnect immediately and close recovery. Park that network
+          // in RAM behind a non-unicast BSSID until timeout. Never save it.
+          if (radio->has_sta()) {
+            if (id(previous_network).get_ssid().empty()) id(previous_network) = radio->get_sta();
+            wifi::WiFiAP paused;
+            paused.set_ssid("Temporary offline station");
+            paused.set_bssid({0x03, 0, 0, 0, 0, 1});
+            paused.set_password(str_sprintf("%08x%08x", (unsigned) random_uint32(), (unsigned) random_uint32()));
+            radio->set_sta(paused);
+          }
+          id(plug_improv).stop();
+          ESP_LOGW("recovery", "Temporary recovery requested. Stay with the plug.");
+      - delay: 5min
+      # Do not interrupt an upload that started before the window expired.
+      - wait_until:
+          condition:
+            lambda: 'return !ota::UpdateLock::any_held();'
+      - lambda: |-
+          auto *radio = id(plug_wifi);
+          radio->set_ap(id(normal_hotspot));
+          radio->set_ap_timeout(90000);
+          if (!radio->is_connected()) {
+            radio->disable();
+            if (id(previous_network).get_ssid().empty()) {
+              App.safe_reboot();
+              return;
+            }
+            radio->set_sta(id(previous_network));
+            radio->enable();
+          }
+          ESP_LOGI("recovery", "Protected fallback restored");
+
+button:
+  # Normal restart
+  - platform: restart
+    name: "Restart"
+    id: device_restart
+    entity_category: diagnostic
+
+  # Recovery restart
+  - platform: safe_mode
+    name: "Safe Mode"
+    id: device_safe_mode
+    internal: false
+    entity_category: config
+
+# Home Assistant supplies local time so daily consumption resets at midnight.
+# For standalone time, replace the homeassistant entry with the commented SNTP entry.
+time:
+  - platform: homeassistant
+    id: plug_time
+    timezone: "${timezone}"
+#   - platform: sntp
+#     id: plug_time
+#     timezone: "${timezone}"
+#     update_interval: 6h
+#     servers:
+#       - "0.pool.ntp.org"
+#       - "1.pool.ntp.org"
+#       - "2.pool.ntp.org"
+
+    # Optional. Enable with the Last Restart template above, under the active time source.
+#     on_time_sync:
+#       then:
+#         - if:
+#             condition:
+#               lambda: 'return !id(device_last_restart).has_state();'
+#             then:
+#               - text_sensor.template.publish:
+#                   id: device_last_restart
+#                   state: !lambda |-
+#                     const auto boot = id(plug_time).now().timestamp - millis() / 1000;
+#                     return ESPTime::from_epoch_local(boot).strftime("%a %d %b %Y - %I:%M:%S %p");

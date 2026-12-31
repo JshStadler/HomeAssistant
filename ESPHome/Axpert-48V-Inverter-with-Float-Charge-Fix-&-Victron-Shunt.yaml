@@ -1,4 +1,5 @@
 substitutions:
+  kodak_readout_key: !secret kodak_instant_readout_key
   name: kodak
   inverter: vmiii
   smartshunt: victron
@@ -18,6 +19,8 @@ substitutions:
   text_update: 5s
   
 esphome:
+  includes:
+    - <aes/esp_aes.h>
   name: ${name}
   friendly_name: Kodak Inverter
   comment: Axpert 48V Inverter with LiFePO4 SoC Hysteresis, Filtered SmartShunt SoC
@@ -28,6 +31,11 @@ esphome:
   on_boot:
     - priority: -100
       then:
+        # A restored Bluetooth selection must never consume the faulty wired feed during boot.
+        - lambda: |-
+            id(shunt_ble_active) = id(use_shunt_ble).state;
+            id(shunt_booted) = true;
+        - script.execute: apply_shunt_scan
         - if:
             condition:
               lambda: |-
@@ -115,6 +123,35 @@ web_server:
     password: !secret web_server_password
     type: digest
 globals:
+  # A switch request starts the scanner. Only validated data can replace the live wire.
+  - id: shunt_booted
+    type: bool
+    initial_value: 'false'
+  - id: shunt_ble_active
+    type: bool
+    initial_value: 'false'
+  - id: shunt_filter_used
+    type: bool
+    initial_value: 'false'
+  - id: wire_samples
+    type: uint32_t
+    initial_value: '0'
+  - id: ble_samples
+    type: uint32_t
+    initial_value: '0'
+  - id: ble_stamp
+    type: uint32_t
+    initial_value: '0'
+  - id: wire_stamp
+    type: uint32_t
+    initial_value: '0'
+  - id: ble_count
+    type: int
+    initial_value: '0'
+  - id: ble_seen_ms
+    type: uint32_t
+    initial_value: '0'
+
   
   - id: ${name}_${inverter}_PV_power_total_yesterday_global
     type: float
@@ -189,14 +226,93 @@ time:
 
 
 
-######################## Victron Bluetooth ###########
+# Passive Victron Instant Readout. Use Product info > Instant readout details.
+# The pairing PIN is never used. The per-device key stays in secrets.yaml.
+esp32_ble_tracker:
+  id: shunt_tracker
+  scan_parameters:
+    continuous: false
+    active: false
+    interval: 320ms
+    window: 100ms
+  on_ble_manufacturer_data_advertise:
+    - mac_address: !secret kodak_ble_mac
+      manufacturer_id: "02E1"
+      then:
+        - lambda: |-
+            if (!id(use_shunt_ble).state) return;  // Ignore callbacks queued before stop.
+            // Victron Extra Manufacturer Data, product advertisement / battery monitor.
+            const uint32_t now = millis();
+            id(ble_seen_ms) = now;
+            if (x.size() < 23 || x[0] != 0x10 || x[4] != 0x02) return;
+            static constexpr char hex[] = "${kodak_readout_key}";
+            static_assert(sizeof(hex) == 33, "Expected a 16-byte Victron Instant Readout key");
+            auto digit = [](char c) -> int {
+              if (c >= '0' && c <= '9') return c - '0';
+              if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+              if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+              return -1;
+            };
+            uint8_t secret[16];
+            for (size_t j = 0; j < 16; ++j) {
+              int a = digit(hex[2*j]), b = digit(hex[2*j+1]);
+              if (a < 0 || b < 0) return;
+              secret[j] = (a << 4) | b;
+            }
+            if (x[7] != secret[0]) return;
+            const uint16_t seq = x[5] | (uint16_t(x[6]) << 8);
+            static int previous = -1;
+            if (seq == previous) return;
+            uint8_t counter[16] = {x[5], x[6]}, stream[16] = {}, data[15] = {};
+            size_t offset = 0;
+            esp_aes_context ctx;
+            esp_aes_init(&ctx);
+            int rc = esp_aes_setkey(&ctx, secret, 128);
+            if (rc == 0) rc = esp_aes_crypt_ctr(&ctx, sizeof(data), &offset, counter, stream, x.data()+8, data);
+            esp_aes_free(&ctx);
+            if (rc != 0) return;
+            auto word = [&](size_t p) -> uint32_t { return data[p] | (uint32_t(data[p+1]) << 8); };
+            uint32_t mins = word(0);
+            float volts = int16_t(word(2)) * 0.01f;
+            int32_t ma = (word(8) | (uint32_t(data[10]) << 16)) >> 2;
+            if (ma == 0x3fffff) return;
+            if (ma & 0x200000) ma -= 0x400000;
+            float amps = ma * 0.001f;
+            uint32_t used = word(11) | ((data[13] & 15U) << 16);
+            uint32_t pct = (word(13) >> 4) & 1023U;
+            // Reject missing, out-of-range or implausible 48 V readings. Never infer SoC.
+            if (volts < 32.0f || volts > 65.0f || fabsf(amps) > 500.0f || pct > 1000) return;
+            static int prev_pct = -1;
+            if ((uint32_t)(now - id(ble_stamp)) >= 30000UL || abs(int(pct)-prev_pct) > 20) id(ble_count) = 0;
+            previous = seq;
+            prev_pct = pct;
+            id(ble_stamp) = now;
+            if (id(ble_count) < 9) ++id(ble_count);
+            if (id(ble_count) < 3) return;
+            // On reactivation, refill both seven-entry filters before using them again.
+            if (!id(shunt_ble_active) && (!id(shunt_filter_used) || id(ble_count) >= 9)) {
+              id(shunt_ble_active) = true;
+              id(clear_live_shunt).execute();
+              ESP_LOGI("shunt", "Bluetooth validated and selected");
+            }
+            id(shunt_filter_used) = true;
+            ++id(ble_samples);
+            float soc = pct * 0.1f;
+            float ah = used == 0xfffffU ? NAN : -0.1f * used;
+            static uint32_t report = 0;
+            if (!report || (uint32_t)(now-report) >= 30000UL) {
+              ESP_LOGI("shunt_ble", "%.2f V, %.2f A, %.1f Ah, %.1f%%, selected=%d", volts, amps, ah, soc, int(id(shunt_ble_active)));
+              report = now;
+            }
+            id(bt_battery_voltage).publish_state(volts);
+            if (id(shunt_ble_active)) {
+              id(${name}_${smartshunt}_battery_current).publish_state(amps);
+              id(${name}_${smartshunt}_instantaneous_power).publish_state(roundf(volts * amps));
+              id(${name}_${smartshunt}_consumed_amp_hours).publish_state(ah);
+              id(${name}_${smartshunt}_time_to_go).publish_state(mins == 0xffffU ? NAN : float(mins));
+            }
+            id(bt_state_of_charge).publish_state(soc);
 
-# esp32_ble_tracker:
-
-# victron_ble:
-#   - id: SmartShunt
-#     mac_address: "f1e2b1f5b151"    
-#     bindkey: "730348fa1e6e9711ee67799b8572869f"
 
  ####################### UART #######################
 
@@ -271,56 +387,49 @@ number:
   - platform: template
     name: Bulk charge voltage
     id: ${name}_${inverter}_battery_bulk_voltage_number
-    optimistic: true
+    lambda: "return {};"
+    update_interval: never
     unit_of_measurement: 'V'
     icon: mdi:sine-wave
     min_value: 50.0
     max_value: 56.4
     step:  0.1
-    initial_value: 56.4
-    restore_value: true
     mode: 'slider'
-    on_value:
-      then:
-        - output.pipsolar.set_level:
-            id: ${name}_${inverter}_battery_bulk_voltage_set
-            value: !lambda return (float(id(${name}_${inverter}_battery_bulk_voltage_number).state));
+    set_action:
+      - output.pipsolar.set_level:
+          id: ${name}_${inverter}_battery_bulk_voltage_set
+          value: !lambda return roundf(x * 10.0f) / 10.0f;
 
   - platform: template
     name: Float charge voltage
     id: ${name}_${inverter}_battery_float_voltage_number
-    optimistic: true
+    lambda: "return {};"
+    update_interval: never
     unit_of_measurement: 'V'
     icon: mdi:sine-wave
     min_value: 50.0
     max_value: 56.4
     step:  0.1
-    initial_value: 53.6
-    restore_value: true
     mode: 'slider'
-    on_value:
-      then:
-        - output.pipsolar.set_level:
-            id: ${name}_${inverter}_battery_float_voltage_set
-            value: !lambda return (float(id(${name}_${inverter}_battery_float_voltage_number).state));                  
-            
+    set_action:
+      - output.pipsolar.set_level:
+          id: ${name}_${inverter}_battery_float_voltage_set
+          value: !lambda return roundf(x * 10.0f) / 10.0f;
   - platform: template
     name: Cutoff voltage
     id: ${name}_${inverter}_battery_under_voltage_number
-    optimistic: true
+    lambda: "return {};"
+    update_interval: never
     unit_of_measurement: 'V'
     icon: mdi:sine-wave
     min_value: 42.0
     max_value: 48.0
     step:  0.1
-    initial_value: 48.0
-    restore_value: true
     mode: 'slider'
-    on_value:
-      then:
-        - output.pipsolar.set_level:
-            id: ${name}_${inverter}_battery_under_voltage_set
-            value: !lambda return (id(${name}_${inverter}_battery_under_voltage_number).state);
+    set_action:
+      - output.pipsolar.set_level:
+          id: ${name}_${inverter}_battery_under_voltage_set
+          value: !lambda return roundf(x * 10.0f) / 10.0f;
 
  #  - platform: template
  #    name: Recharge voltage
@@ -462,6 +571,43 @@ number:
     mode: 'slider'
 
 script:
+  - id: clear_live_shunt
+    then:
+      - lambda: |-
+          id(${name}_${smartshunt}_soc_raw_seen) = false;
+          id(${name}_${smartshunt}_soc_last_valid_ms) = 0;
+          id(${name}_${smartshunt}_battery_voltage).publish_state(NAN);
+          id(${name}_${smartshunt}_battery_current).publish_state(NAN);
+          id(${name}_${smartshunt}_instantaneous_power).publish_state(NAN);
+          id(${name}_${smartshunt}_consumed_amp_hours).publish_state(NAN);
+          id(${name}_${smartshunt}_state_of_charge).publish_state(NAN);
+          id(${name}_${smartshunt}_time_to_go).publish_state(NAN);
+
+  - id: apply_shunt_scan
+    then:
+      - if:
+          condition:
+            switch.is_on: use_shunt_ble
+          then:
+            - esp32_ble_tracker.start_scan:
+                id: shunt_tracker
+                continuous: true
+            - logger.log: "SmartShunt passive Bluetooth scan enabled"
+          else:
+            - esp32_ble_tracker.stop_scan:
+                id: shunt_tracker
+            - lambda: |-
+                id(ble_samples) = 0;
+                id(ble_seen_ms) = 0;
+                id(ble_stamp) = 0;
+                id(ble_count) = 0;
+                id(bluetooth_rate).publish_state(0);
+                if (id(shunt_ble_active)) {
+                  id(shunt_ble_active) = false;
+                  id(clear_live_shunt).execute();
+                }
+                ESP_LOGI("shunt", "Bluetooth scan disabled, VE.Direct selected");
+
 
   # ============================================================
   # LiFePO4 CHARGING STATE MACHINE
@@ -730,6 +876,21 @@ script:
                 );
 
 switch:
+  # Manual only. A missing selected source must not silently enable the other one.
+  - platform: template
+    name: "Use Bluetooth for SmartShunt"
+    id: use_shunt_ble
+    entity_category: config
+    icon: mdi:bluetooth
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_state:
+      - if:
+          condition:
+            lambda: 'return id(shunt_booted);'
+          then:
+            - script.execute: apply_shunt_scan
+
 
   - platform: restart
     name: "ESP Restart"
@@ -752,32 +913,6 @@ sensor:
     state_class: "measurement"
     entity_category: "diagnostic"
     
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "Time remaining"
-  #   type: TIME_TO_GO
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "Shunt Battery voltage"
-  #   type: BATTERY_VOLTAGE
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "Midpoint Battery Voltage"
-  #   # AUX_VOLTAGE or MID_VOLTAGE or TEMPERATURE.
-  #   # Depending on configuration of SmartShunt.
-  #   type: MID_VOLTAGE
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "Current"
-  #   type: BATTERY_CURRENT
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "Consumed Ah"
-  #   type: CONSUMED_AH
-  # - platform: victron_ble
-  #   victron_ble_id: SmartShunt
-  #   name: "State of charge"
-  #   type: STATE_OF_CHARGE
 
   - platform: pip8048
     pipsolar_id: inverter0
@@ -811,12 +946,45 @@ sensor:
     battery_under_voltage:
       id: ${name}_${inverter}_battery_under_voltage
       name: "Battery cutoff voltage"
+      accuracy_decimals: 1
+      on_value:
+        then:
+          - lambda: |-
+              if (!std::isfinite(x)) return;
+              const float voltage = roundf(x * 10.0f) / 10.0f;
+              auto *slider = id(${name}_${inverter}_battery_under_voltage_number);
+              if (voltage >= slider->traits.get_min_value() && voltage <= slider->traits.get_max_value()
+                  && voltage != slider->state) {
+                slider->publish_state(voltage);
+              }
     battery_bulk_voltage:
       id: ${name}_${inverter}_battery_bulk_voltage
       name: "Bulk voltage"
+      accuracy_decimals: 1
+      on_value:
+        then:
+          - lambda: |-
+              if (!std::isfinite(x)) return;
+              const float voltage = roundf(x * 10.0f) / 10.0f;
+              auto *slider = id(${name}_${inverter}_battery_bulk_voltage_number);
+              if (voltage >= slider->traits.get_min_value() && voltage <= slider->traits.get_max_value()
+                  && voltage != slider->state) {
+                slider->publish_state(voltage);
+              }
     battery_float_voltage:
       id: ${name}_${inverter}_battery_float_voltage
       name: "Float voltage"
+      accuracy_decimals: 1
+      on_value:
+        then:
+          - lambda: |-
+              if (!std::isfinite(x)) return;
+              const float voltage = roundf(x * 10.0f) / 10.0f;
+              auto *slider = id(${name}_${inverter}_battery_float_voltage_number);
+              if (voltage >= slider->traits.get_min_value() && voltage <= slider->traits.get_max_value()
+                  && voltage != slider->state) {
+                slider->publish_state(voltage);
+              }
     # battery_type:
       # id: ${name}_${inverter}_battery_type
       #name: ${name}_${inverter}_battery_type
@@ -1234,162 +1402,273 @@ sensor:
 
   ############# Victron SmartShunt ##################  
 
-  - platform: victron
-    victron_id: victron0
-    battery_voltage:
-      id: "${name}_${smartshunt}_battery_voltage"
-      name: "Battery voltage"
-      accuracy_decimals: 2
-      device_class: "voltage"
-      state_class: "measurement"
-      filters:
+  - platform: template
+    id: wired_rate
+    name: "SmartShunt wired readings per minute"
+    entity_category: diagnostic
+    icon: mdi:counter
+    accuracy_decimals: 0
+    unit_of_measurement: "readings/min"
+    update_interval: never
+  - platform: template
+    id: bluetooth_rate
+    name: "SmartShunt Bluetooth readings per minute"
+    entity_category: diagnostic
+    icon: mdi:counter
+    accuracy_decimals: 0
+    unit_of_measurement: "readings/min"
+    update_interval: never
+
+  # Existing entities. The switch selects only the six live shunt readings.
+  - platform: template
+    id: "${name}_${smartshunt}_battery_voltage"
+    name: "Battery voltage"
+    unit_of_measurement: "V"
+    accuracy_decimals: 2
+    update_interval: never
+    device_class: voltage
+    state_class: measurement
+    filters:
+      - timeout: 60s
+
+  - platform: template
+    id: "${name}_${smartshunt}_battery_current"
+    name: "Battery current"
+    unit_of_measurement: "A"
+    accuracy_decimals: 2
+    update_interval: never
+    device_class: current
+    state_class: measurement
+    filters:
+      - timeout: 60s
+
+  - platform: template
+    id: "${name}_${smartshunt}_instantaneous_power"
+    name: "Battery instantaneous power"
+    unit_of_measurement: "W"
+    accuracy_decimals: 0
+    update_interval: never
+    device_class: power
+    state_class: measurement
+    filters:
+      # Preserve Unknown during a source change. Clamp only finite samples.
+      - lambda: |-
+          if (!std::isfinite(x)) return NAN;
+          return std::max(-10000.0f, std::min(10000.0f, x));
+      - timeout: 60s
+
+  - platform: template
+    id: "${name}_${smartshunt}_consumed_amp_hours"
+    name: "Consumed Ah"
+    state_class: measurement
+    unit_of_measurement: "Ah"
+    accuracy_decimals: 2
+    update_interval: never
+    filters:
+      - timeout: 60s
+
+  - platform: template
+    id: "${name}_${smartshunt}_state_of_charge"
+    name: "State of Charge"
+    unit_of_measurement: "%"
+    accuracy_decimals: 1
+    update_interval: never
+    device_class: battery
+    state_class: measurement
+    on_value:
+      then:
+        - if:
+            condition:
+              lambda: 'return std::isfinite(x) && x >= 0.0f && x <= 100.0f;'
+            then:
+              # ----------------------------------------------------------
+              # Low-SoC source-priority fallback with recovery hysteresis.
+              # Restore SBU only when this automation originally selected SUB.
+              # ----------------------------------------------------------
+              - if:
+                  condition:
+                    lambda: |-
+                      return id(${name}_${inverter}_grid_recovery_soc).state
+                          > id(${name}_${inverter}_grid_fallback_soc).state;
+                  then:
+                    - if:
+                        condition:
+                          lambda: |-
+                            return !isnan(x)
+                                && (x < id(${name}_${inverter}_grid_fallback_soc).state)
+                                && (id(${name}_${inverter}_output_source_priority_select).current_option()
+                                    != "Solar Utility Battery");
+                        then:
+                          - select.set:
+                              id: ${name}_${inverter}_output_source_priority_select
+                              option: "Solar Utility Battery"
+                          - lambda: |-
+                              id(${name}_${inverter}_grid_fallback_active) = true;
+                          - logger.log:
+                              level: WARN
+                              tag: "grid_fallback"
+                              format: "SoC %.1f%% < %.0f%% -> switching to Solar Utility Battery"
+                              args:
+                                - 'x'
+                                - 'id(${name}_${inverter}_grid_fallback_soc).state'
+                        else:
+                          - if:
+                              condition:
+                                lambda: |-
+                                  return !isnan(x)
+                                      && (x >= id(${name}_${inverter}_grid_recovery_soc).state)
+                                      && id(${name}_${inverter}_grid_fallback_active);
+                              then:
+                                - if:
+                                    condition:
+                                      lambda: |-
+                                        return id(${name}_${inverter}_output_source_priority_select).current_option()
+                                            == "Solar Utility Battery";
+                                    then:
+                                      - select.set:
+                                          id: ${name}_${inverter}_output_source_priority_select
+                                          option: "Solar Battery Utility"
+                                      - logger.log:
+                                          level: INFO
+                                          tag: "grid_fallback"
+                                          format: "SoC %.1f%% >= %.0f%% -> recovered, restoring Solar Battery Utility"
+                                          args:
+                                            - 'x'
+                                            - 'id(${name}_${inverter}_grid_recovery_soc).state'
+
+                                # If the user manually changed source priority during
+                                # fallback, stop owning the fallback without changing it.
+                                - lambda: |-
+                                    id(${name}_${inverter}_grid_fallback_active) = false;
+                  else:
+                    - logger.log:
+                        level: ERROR
+                        tag: "grid_fallback"
+                        format: "Invalid grid thresholds: recovery SoC must be greater than fallback SoC"
+
+              # Any newly published filtered SoC also re-evaluates charging mode.
+              - script.execute: ${name}_${inverter}_evaluate_charging_mode
+
+  - platform: template
+    id: "${name}_${smartshunt}_time_to_go"
+    name: "Time to go"
+    state_class: measurement
+    device_class: duration
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    update_interval: never
+    filters:
+      - timeout: 60s
+  - platform: template
+    update_interval: never
+    id: bt_battery_voltage
+    internal: true
+    filters:
       - quantile:
           window_size: 7
           send_every: 4
           send_first_at: 3
-          quantile: .3
-       #      on_value:
- #       - if:  ##### si tension batterie < seuil bas    ######
- #          condition:
- #            and:
- #              - switch.is_on: ${name}_ats_automatic_control
- #              - lambda: |-
- #                 return ( ( float(id(${name}_${smartshunt}_total_voltage).state) < float(id(${name}_${ats}_tension_bascule_solar_to_grid_number).state) )     );            
- #          then:
- #            - script.execute: script_from_solar_to_grid
- 
- #       - if:  ##### si tension batterie > seuil haut    ######
- #          condition:
- #            and: 
- #              - switch.is_on: ${name}_ats_automatic_control
- #              - lambda: |-
- #                  return ( ( float(id(${name}_${smartshunt}_total_voltage).state) > float(id(${name}_${ats}_tension_bascule_solar_to_grid_number).state) )     );            
- #          then:
- #            - script.execute: script_from_grid_to_solar
+          quantile: 0.3
+    on_value:
+      then:
+        - lambda: |-
+            if (id(shunt_ble_active)) id(${name}_${smartshunt}_battery_voltage).publish_state(x);
+  - platform: template
+    update_interval: never
+    id: bt_state_of_charge
+    internal: true
+    filters:
+      - lambda: 'if (!std::isfinite(x) || x < 0 || x > 100) return {}; return x;'
+      - median:
+          window_size: 7
+          send_every: 3
+          send_first_at: 3
+    on_raw_value:
+      then:
+        - lambda: |-
+            if (std::isfinite(x) && x >= 0.0f && x <= 100.0f) {
+              
+              if (id(shunt_ble_active)) {
+                id(${name}_${smartshunt}_soc_last_valid_ms) = millis();
+                id(${name}_${smartshunt}_soc_raw_seen) = true;
+              }
+            }
+    on_value:
+      then:
+        - lambda: |-
+            if (id(shunt_ble_active)) id(${name}_${smartshunt}_state_of_charge).publish_state(x);
+  # VE.Direct history remains wired. The two sources filter independently.
+  - platform: victron
+    victron_id: victron0
+    battery_voltage:
+      id: ve_battery_voltage
+      internal: true
+      filters:
+        - quantile:
+            window_size: 7
+            send_every: 4
+            send_first_at: 3
+            quantile: 0.3
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_battery_voltage).publish_state(x);
     midpoint_deviation_of_the_battery_bank:
       id: "${name}_${smartshunt}_midpoint_deviation_of_the_battery_bank"
       name: "Battery midpoint voltage deviation"
       accuracy_decimals: 2
     battery_current:
-      id: "${name}_${smartshunt}_battery_current"
-      name: "Battery current"
-      device_class: "current"
-      state_class: "measurement"
-      accuracy_decimals: 2
+      id: ve_battery_current
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              if (std::isfinite(x)) ++id(wire_samples);
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_battery_current).publish_state(x);
     instantaneous_power:
-      id: "${name}_${smartshunt}_instantaneous_power"
-      name: "Battery instantaneous power"
-      device_class: "power"
-      state_class: "measurement"
-      filters:
-        - clamp:
-            min_value: -10000
-            max_value: 10000
+      id: ve_instantaneous_power
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_instantaneous_power).publish_state(x);
     consumed_amp_hours:
-      id: "${name}_${smartshunt}_consumed_amp_hours"
-      name: "Consumed Ah"
-      accuracy_decimals: 2
+      id: ve_consumed_amp_hours
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_consumed_amp_hours).publish_state(x);
     state_of_charge:
-      id: "${name}_${smartshunt}_state_of_charge"
-      name: "State of Charge"
-      device_class: battery
-      state_class: measurement
-      accuracy_decimals: 1
-
-      # SoC changes slowly. Use one median-filtered value for both Home
-      # Assistant and all inverter/grid threshold decisions. Median rejects
-      # isolated high/low outliers without biasing the value downward.
+      id: ve_state_of_charge
+      internal: true
       filters:
+        - lambda: 'if (!std::isfinite(x) || x < 0 || x > 100) return {}; return x;'
         - median:
             window_size: 7
             send_every: 3
             send_first_at: 3
-
-      # Raw SoC is NOT used for any threshold decision. Valid raw frames only
-      # refresh the communication heartbeat. Invalid/stray frames are ignored
-      # so a single bad frame cannot force current-based fallback.
       on_raw_value:
         then:
           - lambda: |-
-              if (!isnan(x) && x >= 0.0f && x <= 100.0f) {
-                id(${name}_${smartshunt}_soc_last_valid_ms) = millis();
-                id(${name}_${smartshunt}_soc_raw_seen) = true;
+              if (std::isfinite(x) && x >= 0.0f && x <= 100.0f) {
+                id(wire_stamp) = millis();
+                if (!id(shunt_ble_active)) {
+                  id(${name}_${smartshunt}_soc_last_valid_ms) = millis();
+                  id(${name}_${smartshunt}_soc_raw_seen) = true;
+                }
               }
-
-      # All actual decisions below use x, which is the filtered/published SoC.
       on_value:
         then:
-          # ----------------------------------------------------------
-          # Low-SoC source-priority fallback with recovery hysteresis.
-          # Restore SBU only when this automation originally selected SUB.
-          # ----------------------------------------------------------
-          - if:
-              condition:
-                lambda: |-
-                  return id(${name}_${inverter}_grid_recovery_soc).state
-                      > id(${name}_${inverter}_grid_fallback_soc).state;
-              then:
-                - if:
-                    condition:
-                      lambda: |-
-                        return !isnan(x)
-                            && (x < id(${name}_${inverter}_grid_fallback_soc).state)
-                            && (id(${name}_${inverter}_output_source_priority_select).current_option()
-                                != "Solar Utility Battery");
-                    then:
-                      - select.set:
-                          id: ${name}_${inverter}_output_source_priority_select
-                          option: "Solar Utility Battery"
-                      - lambda: |-
-                          id(${name}_${inverter}_grid_fallback_active) = true;
-                      - logger.log:
-                          level: WARN
-                          tag: "grid_fallback"
-                          format: "SoC %.1f%% < %.0f%% -> switching to Solar Utility Battery"
-                          args:
-                            - 'x'
-                            - 'id(${name}_${inverter}_grid_fallback_soc).state'
-                    else:
-                      - if:
-                          condition:
-                            lambda: |-
-                              return !isnan(x)
-                                  && (x >= id(${name}_${inverter}_grid_recovery_soc).state)
-                                  && id(${name}_${inverter}_grid_fallback_active);
-                          then:
-                            - if:
-                                condition:
-                                  lambda: |-
-                                    return id(${name}_${inverter}_output_source_priority_select).current_option()
-                                        == "Solar Utility Battery";
-                                then:
-                                  - select.set:
-                                      id: ${name}_${inverter}_output_source_priority_select
-                                      option: "Solar Battery Utility"
-                                  - logger.log:
-                                      level: INFO
-                                      tag: "grid_fallback"
-                                      format: "SoC %.1f%% >= %.0f%% -> recovered, restoring Solar Battery Utility"
-                                      args:
-                                        - 'x'
-                                        - 'id(${name}_${inverter}_grid_recovery_soc).state'
-
-                            # If the user manually changed source priority during
-                            # fallback, stop owning the fallback without changing it.
-                            - lambda: |-
-                                id(${name}_${inverter}_grid_fallback_active) = false;
-              else:
-                - logger.log:
-                    level: ERROR
-                    tag: "grid_fallback"
-                    format: "Invalid grid thresholds: recovery SoC must be greater than fallback SoC"
-
-          # Any newly published filtered SoC also re-evaluates charging mode.
-          - script.execute: ${name}_${inverter}_evaluate_charging_mode
-
+          - lambda: |-
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_state_of_charge).publish_state(x);
     time_to_go:
-      id: "${name}_${smartshunt}_time_to_go"
-      name: "Time to go"
+      id: ve_time_to_go
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              if (!id(shunt_ble_active)) id(${name}_${smartshunt}_time_to_go).publish_state(x);
     # depth_of_the_deepest_discharge:
     #   id: "${name}_${smartshunt}_depth_of_the_deepest_discharge"
     #   name: "Depth of the deepest discharge (Shunt)"
@@ -1582,6 +1861,7 @@ sensor:
     lambda: |-
           float i = ${battery_ah_capacity} + id(${name}_${smartshunt}_consumed_amp_hours).state;
           float e = id(${name}_${smartshunt}_battery_voltage).state;
+          if (!std::isfinite(i) || !std::isfinite(e)) return NAN;
           float w = 0.0;
           if (i > 0) {
             w =  i * e;
@@ -1599,13 +1879,48 @@ sensor:
     lambda: |-
           float i = id(${name}_${smartshunt}_consumed_amp_hours).state;
           float e = id(${name}_${smartshunt}_battery_voltage).state;
+          if (!std::isfinite(i) || !std::isfinite(e)) return NAN;
           float w = 0.0;
           if (i < 0) {
             w = i * e;
           }
           return {w * -1};
 
+# The Bluetooth count remains zero whenever the scanner is stopped.
+interval:
+  - interval: 60s
+    startup_delay: 60s
+    then:
+      - lambda: |-
+          id(wired_rate).publish_state(id(wire_samples));
+          id(bluetooth_rate).publish_state(id(ble_samples));
+          id(wire_samples) = 0;
+          id(ble_samples) = 0;
+
 binary_sensor:
+  - platform: template
+    name: "SmartShunt Bluetooth ready"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(use_shunt_ble).state && id(shunt_ble_active) && id(ble_count) >= 3 && (uint32_t)(millis() - id(ble_stamp)) < 30000UL;'
+  - platform: template
+    name: "SmartShunt wired data fresh"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(wire_stamp) != 0 && (uint32_t)(millis() - id(wire_stamp)) < 60000UL;'
+  - platform: template
+    name: "SmartShunt Bluetooth in range"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: 'return id(ble_seen_ms) != 0 && (uint32_t)(millis() - id(ble_seen_ms)) < 30000UL;'
+
+  - platform: template
+    name: "SmartShunt data fresh"
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: |-
+      return id(${name}_${smartshunt}_soc_raw_seen) &&
+             (uint32_t)(millis() - id(${name}_${smartshunt}_soc_last_valid_ms)) < 60000UL;
 
   - platform: template 
     name: "Grid Power State"
@@ -1658,6 +1973,7 @@ text_sensor:
   - platform: template
     name: "ESP Uptime"
     lambda: |-
+      if (!std::isfinite(id(uptime_sec).state)) return {"Starting"};
       int seconds = (id(uptime_sec).state);
       int days = seconds / (24 * 3600);
       seconds = seconds % (24 * 3600); 
@@ -1681,6 +1997,7 @@ text_sensor:
     name: "Time to go (Segmented)"
     id: "${name}_${smartshunt}_time_to_go_segmented"
     lambda: |-
+      if (!std::isfinite(id(${name}_${smartshunt}_time_to_go).state)) return {"Unknown"};
       int minutes = (id(${name}_${smartshunt}_time_to_go).state);
       int days = minutes / 1440;
       minutes = minutes % 1440;
@@ -1813,4 +2130,3 @@ select:
         "100": "100A"
         "110": "110A"
         "120": "120A"
-

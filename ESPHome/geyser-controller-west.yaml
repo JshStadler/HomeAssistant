@@ -1,0 +1,2057 @@
+# SmartPad DIN controller • West • original ESP32 revision 3.1
+# Adapted from Smartpadza Device_Configs v1.0.0, d8a25c873a7f25d6a870aa003a30d324c638949e.
+# Standalone. For this controller only. Install the application via normal OTA.
+# Keep the existing West API key in geyser_west_api_key.
+# Heat Once (power drop) and Heat For (elapsed time) run locally.
+# Set Start When and the relevant time/delay, then press the chosen run button.
+# The existing Heat Once switch remains an immediate shortcut. It ignores Start When.
+# Local weekly schedule. Use the companion card to edit and save all seven days.
+# HA and SNTP share the ESP clock. If both are unavailable, open the local page
+# and explicitly set an unsynchronized clock from the browser. Weekly control resumes after valid clock and meter data.
+# No HA weekly automation is required. Disable any earlier weekly automations.
+# An unfinished run or queue is cancelled on reboot. Times use Africa/Johannesburg.
+# Start with the relay OFF. A low load after sustained draw is an inference,
+# not a temperature measurement. A restart during a run requests OFF.
+# Single-file ESPHome build. Find substitutions: near the end for pins and settings.
+# Also set web_server_username and web_server_password in secrets.yaml.
+# Also requires wifi_ssid, wifi_password and ap_password in secrets.yaml.
+# Main Relay shows the last command. No physical contact feedback is available.
+# Restore Previous State defaults to OFF without a saved state. A 10 s hold
+# erases preferences, including overload history. The compiled firmware stays.
+
+esp32:
+  board: esp32dev
+  variant: ESP32
+  framework:
+    type: esp-idf
+    advanced:
+      flash_chip: generic
+      minimum_chip_revision: "3.1"
+      sram1_as_iram: true
+
+esphome:
+  name: "${name}"
+  name_add_mac_suffix: false
+  friendly_name: "${friendly_name}"
+  comment: "SmartPad ESP32 DIN energy metering controller"
+  min_version: 2026.12.0
+  project:
+    name: "SmartPad.Energy Metering Din Controller"
+    version: "v1.0.0"
+  on_boot:
+    # Both coils start inactive. Issue just one command after preferences load.
+    - priority: 600
+      then:
+        # Start the pulse when the scheduler is servicing callbacks so meter
+        # initialization and other blocking setup do not extend the pulse.
+        - delay: 1ms
+        - lambda: |-
+            const int mode = id(restore_mode);
+            id(power_mode).publish_state(static_cast<size_t>(mode >= 0 && mode <= 2 ? mode : 0));
+            id(editor_ready) = true;
+            id(editor_status).publish_state("Select a day and window");
+            id(publish_week).execute();
+            id(trip_counter).publish_state(id(overload_count));
+            id(publish_heat_stats).execute();
+            id(heat_once).publish_state(false);
+            id(minutes_left).publish_state(0);
+            if (id(heat_record)[0] == 1 || id(heat_record)[0] == 14) {
+              id(stop_reason) = 8;
+              id(relay_main).turn_off();
+              return;
+            }
+            id(heat_stage).publish_state("Idle");
+            // An enabled week takes priority. Wait for a valid clock before energising.
+            const bool want_on = !id(week_store)[0] && ((mode == 1) || (mode == 2 && id(last_relay_state)));
+            if (want_on && !id(overload_latched)) id(relay_main).turn_on();
+            else id(relay_main).turn_off();
+  on_shutdown:
+    - priority: 800
+      then:
+        - switch.turn_off: relay_on_pulse
+        - switch.turn_off: relay_off_pulse
+
+preferences:
+  flash_write_interval: 5min
+
+globals:
+  # Only in RAM. No recovery flag survives a restart.
+  - id: normal_hotspot
+    type: wifi::WiFiAP
+  - id: previous_network
+    type: wifi::WiFiAP
+  # These two keys and types match the original SmartPad preferences.
+  - id: restore_mode
+    type: int
+    restore_value: true
+    initial_value: "2"
+    setup_priority: 810
+  - id: last_relay_state
+    type: bool
+    restore_value: true
+    initial_value: "false"
+    setup_priority: 810
+  - id: overload_count
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+    setup_priority: 810
+  - id: overload_latched
+    type: bool
+    restore_value: true
+    initial_value: "false"
+    setup_priority: 810
+  - id: command_pending
+    type: bool
+    initial_value: "false"
+  - id: desired_on
+    type: bool
+    initial_value: "false"
+  - id: pulse_target
+    type: bool
+    initial_value: "false"
+  - id: leds_enabled
+    type: bool
+    initial_value: "false"
+  - id: status_led_requested
+    type: bool
+    initial_value: "false"
+
+  # Persistent result (1 = unfinished) and report number.
+  - id: heat_record
+    type: "std::array<uint32_t, 9>"
+    initial_value: "std::array<uint32_t, 9>{}"
+    restore_value: true
+    setup_priority: 810
+  - id: stop_reason
+    type: int
+    initial_value: "0"
+  - id: heat_started
+    type: uint32_t
+    initial_value: "0"
+  - id: heat_max_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: meter_at
+    type: uint32_t
+    initial_value: "0"
+  - id: meter_valid
+    type: bool
+    initial_value: "false"
+  - id: high_since
+    type: uint32_t
+    initial_value: "0"
+  - id: low_since
+    type: uint32_t
+    initial_value: "0"
+  - id: heat_confirmed
+    type: bool
+    initial_value: "false"
+  - id: last_clear_sample
+    type: uint32_t
+    initial_value: "0"
+
+  # Mode 0 = Heat Once, 1 = Heat For, 2 = weekly time block.
+  - id: run_kind
+    type: int
+    initial_value: "0"
+  - id: queued_at
+    type: uint32_t
+    initial_value: "0"
+  - id: wait_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: queued_seconds
+    type: int
+    initial_value: "0"
+
+  # [enabled, Mon start1, Mon end1, ..., Sun end4], in local minutes.
+  # Never reinterpret an older Heat Once run record as a schedule.
+  - id: week_store
+    type: "std::array<uint16_t, 57>"
+    initial_value: "std::array<uint16_t, 57>{}"
+    restore_value: true
+    setup_priority: 810
+  - id: seen_minute
+    type: uint32_t
+    initial_value: "0"
+  - id: weekly_deadline
+    type: uint32_t
+    initial_value: "0"
+
+  - id: editor_ready
+    type: bool
+    initial_value: "false"
+
+# One atomic weekly edit. Fixed-width decimal minutes, 00000000 = unused.
+# The card renders the value as regular clock fields. Reject malformed input.
+text:
+  - platform: template
+    id: weekly_plan
+    name: "Weekly Plan"
+    mode: text
+    entity_category: config
+    min_length: 225
+    max_length: 225
+    optimistic: false
+    set_action:
+      - lambda: |-
+          if (x.size() != 225 || (x[0] != '0' && x[0] != '1')) return;
+          auto week = id(week_store);
+          week[0] = x[0] - '0';
+          for (int i = 1; i <= 56; i++) {
+            int value = 0;
+            for (int j = 0; j < 4; j++) {
+              const char c = x[1 + 4 * (i - 1) + j];
+              if (c < '0' || c > '9') return;
+              value = 10 * value + (c - '0');
+            }
+            week[i] = value;
+          }
+          for (int d = 0; d < 7; d++) {
+            int last = -1;
+            for (int k = 1 + d * 8; k < 9 + d * 8; k += 2) {
+              const int start = week[k], end = week[k + 1];
+              if (!start && !end) continue;
+              if (start <= last || end <= start || end > 1440) return;
+              last = end;
+            }
+          }
+          const auto previous = id(week_store);
+          id(week_store) = week;
+          week_store->update();
+          if (!global_preferences->sync()) {
+            id(week_store) = previous;
+            week_store->update();
+            global_preferences->sync();
+            ESP_LOGW("week", "Could not persist new schedule");
+            return;
+          }
+          if (!week[0] && id(heat_record)[0] == 1 && id(run_kind) == 2)
+            id(end_heat).execute(13);
+          // Re-evaluate on an enable transition. Other edits only affect
+          // a run when the current window changes.
+          if (previous[0] != week[0]) {
+            id(seen_minute) = 0;
+            id(weekly_deadline) = 0;
+          }
+          id(publish_week).execute();
+
+  # Bootstraps the clock only while invalid. Never overrides a valid time.
+  - platform: template
+    name: "Clock Bootstrap"
+    id: clock_bootstrap
+    mode: text
+    min_length: 10
+    max_length: 10
+    optimistic: false
+    entity_category: config
+    disabled_by_default: true
+    set_action:
+      - lambda: |-
+          if (id(plug_time).now().is_valid() || x.size() != 10) return;
+          uint64_t epoch = 0;
+          for (char c : x) {
+            if (c < '0' || c > '9') return;
+            epoch = epoch * 10ULL + (c - '0');
+          }
+          if (epoch < 1767225600ULL || epoch >= 4102444800ULL) return;
+          struct timeval tv{};
+          tv.tv_sec = static_cast<time_t>(epoch);
+          if (::settimeofday(&tv, nullptr) == 0) {
+            id(seen_minute) = 0;
+            id(schedule_clock).update();
+            id(local_date).update();
+          }
+
+datetime:
+  - platform: template
+    type: time
+    name: "Start Time"
+    id: chosen_time
+    optimistic: true
+    restore_value: true
+    initial_value: "17:00:00"
+
+  # HA-native draft fields. No change reaches the week until Save is pressed.
+  - platform: template
+    type: time
+    id: window_start
+    name: "Window Start"
+    optimistic: true
+    initial_value: "00:00:00"
+  - platform: template
+    type: time
+    id: window_end
+    name: "Window End"
+    optimistic: true
+    initial_value: "00:00:00"
+
+select:
+  - platform: template
+    id: start_when
+    name: "Start When"
+    icon: mdi:clock-start
+    options: ["Now", "At time", "After delay"]
+    optimistic: true
+    initial_option: "Now"
+  - platform: template
+    name: "Power On State"
+    id: power_mode
+    icon: mdi:electric-switch
+    optimistic: true
+    initial_option: "Restore Previous State"
+    options:
+      - "Always Off"
+      - "Always On"
+      - "Restore Previous State"
+    set_action:
+      - lambda: |-
+          id(restore_mode) = x == "Always Off" ? 0 : (x == "Always On" ? 1 : 2);
+          restore_mode->update();
+          if (!global_preferences->sync()) ESP_LOGW("relay", "Failed to persist power-on mode");
+
+  - platform: template
+    id: schedule_day
+    name: "Schedule Day"
+    icon: mdi:calendar
+    optimistic: true
+    options: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    initial_option: "Monday"
+    on_value:
+      - lambda: |-
+          if (id(editor_ready)) {
+            id(load_editor).execute();
+            id(editor_status).publish_state("Loaded saved times");
+          }
+  - platform: template
+    id: schedule_slot
+    name: "Schedule Window"
+    icon: mdi:clock-outline
+    optimistic: true
+    initial_option: "Window 1"
+    options: ["Window 1", "Window 2", "Window 3", "Window 4"]
+    on_value:
+      - lambda: |-
+          if (id(editor_ready)) {
+            id(load_editor).execute();
+            id(editor_status).publish_state("Loaded saved times");
+          }
+
+logger:
+  baud_rate: 0
+  level: INFO
+
+debug:
+  update_interval: 60s
+
+api:
+  # A Home Assistant outage alone should not cause a relay controller to reboot.
+  reboot_timeout: 0s
+  encryption:
+    key: !secret geyser_west_api_key
+
+ota:
+  - platform: esphome
+    encryption: {}
+
+wifi:
+  id: geyser_wifi
+  # Preserve time and running timers through extended network outages.
+  reboot_timeout: 0s
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  min_auth_mode: WPA2
+  ap:
+    ssid: "West Geyser Recovery"
+    password: !secret ap_password
+    ap_timeout: 90s
+
+# Captive portal handles recovery uploads only while the AP is active.
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  # ESPHome encodes the YAML block below as a self-contained data URL at build time.
+  # The page needs no JS file or external downloads. local:true selects the stock UI.
+  local: false
+  js_url: "data:text/javascript;charset=utf-8,${geyser_ui | urlencode}"
+  css_url: ""
+  ota: false
+  log: false
+  auth:
+    type: digest
+    username: !secret web_server_username
+    password: !secret web_server_password
+
+improv_ble:
+  id: geyser_improv
+  authorizer: relay_button
+  status_indicator: output_status_led
+
+uart:
+  id: uart_bus
+  tx_pin: ${uart_tx}
+  rx_pin: ${uart_rx}
+  baud_rate: 4800
+  stop_bits: 1
+
+light:
+  - platform: status_led
+    id: status
+    output: output_status_led
+
+output:
+  - platform: template
+    id: output_status_led
+    type: binary
+    write_action:
+      - lambda: |-
+          id(status_led_requested) = state;
+          if (id(leds_enabled)) id(status_pin_output).set_state(state);
+  - platform: gpio
+    id: status_pin_output
+    pin:
+      number: ${status_led_pin}
+      inverted: true
+  - platform: gpio
+    id: relay_pin_output
+    pin:
+      number: ${relay_led_pin}
+      inverted: true
+
+switch:
+  # Active-low latching coils. Never expose either coil to Home Assistant.
+  - platform: gpio
+    id: relay_on_pulse
+    internal: true
+    pin: ${pulse_on_pin}
+    inverted: true
+    restore_mode: ALWAYS_OFF
+    interlock: [relay_off_pulse]
+  - platform: gpio
+    id: relay_off_pulse
+    internal: true
+    pin: ${pulse_off_pin}
+    inverted: true
+    restore_mode: ALWAYS_OFF
+    interlock: [relay_on_pulse]
+
+  - platform: template
+    id: relay_main
+    name: "Main Relay"
+    icon: mdi:power
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          if (id(heat_record)[0] == 14) id(cancel_queue).execute();
+          if (id(stop_reason) != 0) return;
+          if (id(overload_latched) &&
+              (!std::isfinite(id(current_id).state) || id(current_id).state > ${current_limit})) {
+            ESP_LOGW("relay", "ON blocked until meter reports normal current");
+            return;
+          }
+          id(desired_on) = true;
+          id(command_pending) = true;
+          if (!id(drive_relay).is_running()) id(drive_relay).execute();
+    turn_off_action:
+      - lambda: |-
+          if (id(heat_record)[0] == 14) id(cancel_queue).execute();
+          // Any external OFF, including the physical button, cancels an active cycle.
+          if (id(heat_record)[0] == 1 && !id(stop_reason))
+            id(stop_reason) = id(overload_latched) ? 7 : 6;
+          id(desired_on) = false;
+          id(command_pending) = true;
+          if (!id(drive_relay).is_running()) id(drive_relay).execute();
+    on_state:
+      - lambda: |-
+          if (id(leds_enabled)) id(relay_pin_output).set_state(x);
+
+  - platform: template
+    id: night_mode
+    name: "Night Mode"
+    icon: mdi:weather-night
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_state:
+      - lambda: |-
+          id(leds_enabled) = !x;
+          id(status_pin_output).set_state(!x && id(status_led_requested));
+          id(relay_pin_output).set_state(!x && id(relay_main).state);
+
+  - platform: template
+    id: heat_once
+    name: "Heat Once"
+    icon: mdi:water-boiler
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: |-
+          id(begin_run).execute(0, static_cast<int>(id(once_limit).state * 60.0f));
+    turn_off_action:
+      - lambda: |-
+          if (id(heat_record)[0] == 1 && id(run_kind) == 0 && !id(stop_reason))
+            id(relay_main).turn_off();
+
+  - platform: template
+    id: weekly_enabled
+    name: "Weekly Schedule"
+    icon: mdi:calendar-check
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: 'id(edit_week).execute(5);'
+    turn_off_action:
+      - lambda: 'id(edit_week).execute(6);'
+
+interval:
+  # Reconcile the saved week after boot, clock sync and window changes.
+  - interval: 1s
+    then:
+      - lambda: |-
+          const auto &week = id(week_store);
+          if (week[0] != 1 || id(stop_reason)) return;
+          const auto t = id(plug_time).now();
+          if (!t.is_valid()) return;
+          const uint32_t stamp = static_cast<uint32_t>(t.timestamp);
+          const int day = (t.day_of_week + 5) % 7;
+          const int local = t.hour * 60 + t.minute;
+          uint32_t until = 0;
+          for (int k = 1 + day * 8; k < 9 + day * 8; k += 2) {
+            const int a = week[k], b = week[k + 1];
+            if (a <= local && local < b && b <= 1440) {
+              until = stamp + (b - local) * 60 - t.second;
+              break;
+            }
+          }
+          // Each window is identified by its absolute end. Stop or a trip
+          // consumes this window, so ordinary ticks never restart it.
+          const bool changed = id(weekly_deadline) != until;
+          const bool initial = id(seen_minute) == 0;
+          const bool running = id(heat_record)[0] == 1;
+          if (running && id(run_kind) == 2) {
+            if (!until || stamp >= id(weekly_deadline)) {
+              id(end_heat).execute(13);
+              return;
+            }
+            if (changed) {
+              id(weekly_deadline) = until;
+              id(heat_started) = millis();
+              id(heat_max_ms) = (until - stamp) * 1000UL;
+            }
+            id(seen_minute) = stamp / 60;
+            return;
+          }
+          if (!initial && !changed) return;
+          if (id(drive_relay).is_running()) return;
+          const bool busy = running || id(heat_record)[0] == 14;
+          const bool already_on = id(relay_main).state || id(desired_on);
+          // Allow the meter to initialise after clock sync. All existing
+          // run-start checks, trip latches and run-time watchdogs still apply.
+          if (until && !busy && !already_on && !id(overload_latched) &&
+              (!id(meter_valid) || millis() - id(meter_at) >= ${meter_timeout_seconds}000UL)) return;
+          id(seen_minute) = stamp / 60;
+          id(weekly_deadline) = until;
+          if (busy) return;
+          if (!until) {
+            if (already_on) id(relay_main).turn_off();
+            return;
+          }
+          if (!already_on && !id(overload_latched))
+            id(begin_run).execute(2, static_cast<int>(until - stamp));
+  # Keep the deadline independent of the meter, network and Home Assistant clock.
+  - interval: 1s
+    then:
+      - lambda: |-
+          if (id(stop_reason)) return;
+          const uint32_t now = millis();
+          if (id(heat_record)[0] == 14) {
+            const uint32_t waited = now - id(queued_at);
+            if (waited < id(wait_ms)) {
+              const uint32_t left = (id(wait_ms) - waited + 59999UL) / 60000UL;
+              if (id(minutes_left).state != left) id(minutes_left).publish_state(left);
+              return;
+            }
+            id(heat_record)[0] = 0;
+            id(minutes_left).publish_state(0);
+            id(heat_stage).publish_state("Idle");
+            id(begin_run).execute(id(run_kind), id(queued_seconds));
+            return;
+          }
+          if (id(heat_record)[0] != 1) return;
+          const uint32_t elapsed = now - id(heat_started);
+          if (elapsed < id(heat_max_ms)) {
+            const uint32_t left = (id(heat_max_ms) - elapsed + 59999UL) / 60000UL;
+            if (id(minutes_left).state != left) id(minutes_left).publish_state(left);
+          }
+          if (!id(meter_valid) || now - id(meter_at) >= ${meter_timeout_seconds}000UL)
+            id(end_heat).execute(5);
+          else if (now - id(heat_started) >= id(heat_max_ms))
+            id(end_heat).execute(id(run_kind) == 0 ? 4 : (id(run_kind) == 1 ? 12 : 13));
+          else if (id(run_kind) != 0) return;
+          else if (!id(heat_confirmed) && now - id(heat_started) >= ${start_timeout_seconds}000UL)
+            id(end_heat).execute(3);
+          else if (id(heat_confirmed) && now - id(last_clear_sample) >= 120000UL)
+            id(end_heat).execute(11);
+
+script:
+  - id: recovery_window
+    mode: single
+    then:
+      - lambda: |-
+          auto *radio = id(geyser_wifi);
+          id(normal_hotspot) = radio->get_ap();
+          id(previous_network) = radio->get_sta();
+          radio->disable();
+          radio->clear_sta();
+          wifi::WiFiAP temporary;
+          temporary.set_ssid("${name}-recovery");
+          temporary.set_password("");
+          radio->set_ap(temporary);
+          radio->set_ap_timeout(1000);
+          radio->enable();
+          // enable() can reload a network saved by the captive portal. A scan
+          // would reconnect immediately and close recovery. Park that network
+          // in RAM behind a non-unicast BSSID until timeout. Never save it.
+          if (radio->has_sta()) {
+            if (id(previous_network).get_ssid().empty()) id(previous_network) = radio->get_sta();
+            wifi::WiFiAP paused;
+            paused.set_ssid("Temporary offline station");
+            paused.set_bssid({0x03, 0, 0, 0, 0, 1});
+            paused.set_password(str_sprintf("%08x%08x", (unsigned) random_uint32(), (unsigned) random_uint32()));
+            radio->set_sta(paused);
+          }
+          id(geyser_improv).stop();
+          ESP_LOGW("recovery", "Temporary recovery requested. Stay with the controller.");
+      - delay: 5min
+      # Do not interrupt an upload that started before the window expired.
+      - wait_until:
+          condition:
+            lambda: 'return !ota::UpdateLock::any_held();'
+      - lambda: |-
+          auto *radio = id(geyser_wifi);
+          radio->set_ap(id(normal_hotspot));
+          radio->set_ap_timeout(90000);
+          if (!radio->is_connected()) {
+            radio->disable();
+            if (id(previous_network).get_ssid().empty()) {
+              App.safe_reboot();
+              return;
+            }
+            radio->set_sta(id(previous_network));
+            radio->enable();
+          }
+          ESP_LOGI("recovery", "Protected fallback restored");
+
+  # Display saved values for the selected day and slot. An empty slot shows 00:00 twice.
+  - id: load_editor
+    then:
+      - lambda: |-
+          if (!id(editor_ready)) return;
+          const int d = id(schedule_day).active_index().value_or(0);
+          const int n = id(schedule_slot).active_index().value_or(0);
+          if (d > 6 || n > 3) return;
+          const int k = 1 + 8 * d + 2 * n;
+          const int a = id(week_store)[k], b = id(week_store)[k+1];
+          id(window_start).make_call().set_time(a / 60, a % 60, 0).perform();
+          id(window_end).make_call().set_time((b / 60) % 24, b % 60, 0).perform();
+
+  # Update the same validated, persisted week used by the ESP web interface.
+  # 0 save, 1 remove, 2/3/4 copy weekdays/weekends/all, 5 enable, 6 pause.
+  - id: edit_week
+    parameters:
+      op: int
+    then:
+      - lambda: |-
+          if (!id(editor_ready) || op < 0 || op > 6) return;
+          const int d = id(schedule_day).active_index().value_or(7);
+          const int n = id(schedule_slot).active_index().value_or(4);
+          if (d > 6 || n > 3) return;
+          auto week = id(week_store);
+          const int first = 1 + 8 * d;
+          const int selected = first + 2 * n;
+          const int a = id(window_start).hour * 60 + id(window_start).minute;
+          const int raw_end = id(window_end).hour * 60 + id(window_end).minute;
+          // HA time inputs cannot express 24:00. Save maps 00:00 to end of day.
+          const int b = raw_end ? raw_end : ((op == 0 || week[selected+1]) ? 1440 : 0);
+          if (op <= 1) {
+            if (op == 0 && (id(window_start).second || id(window_end).second || b <= a || b > 1440)) {
+              id(editor_status).publish_state("Use a later stop or 00:00 for midnight");
+              return;
+            }
+            week[selected] = op == 0 ? a : 0;
+            week[selected+1] = op == 0 ? b : 0;
+            // Sort and compact so both editors show identical slot numbers.
+            for (int i = first; i < first + 8; i += 2) {
+              for (int j = i+2; j < first + 8; j += 2) {
+                if (week[j+1] && (!week[i+1] || week[j] < week[i])) {
+                  const auto x = week[i], y = week[i+1];
+                  week[i] = week[j]; week[i+1] = week[j+1]; week[j] = x; week[j+1] = y;
+                }
+              }
+              if (i > first && week[i+1] && week[i] <= week[i-1]) {
+                id(editor_status).publish_state("Not saved. Leave a gap between windows");
+                return;
+              }
+            }
+          } else if (op <= 4) {
+            if (week[selected] != a || week[selected+1] != b ||
+                id(window_start).second || id(window_end).second) {
+              id(editor_status).publish_state("Save the current window before copying");
+              return;
+            }
+            if (week[first+1] == 0) {
+              id(editor_status).publish_state("Choose a saved day before copying");
+              return;
+            }
+            for (int i = 0; i < 7; i++) {
+              if ((op == 2 && i >= 5) || (op == 3 && i < 5)) continue;
+              for (int j = 0; j < 8; j++) week[1+8*i+j] = week[first+j];
+            }
+          } else {
+            week[0] = op == 5 ? 1 : 0;
+          }
+          std::string encoded(225, '0');
+          encoded[0] = week[0] ? '1' : '0';
+          for (int i = 1; i <= 56; i++) {
+            int v = week[i];
+            for (int j = 4*i; j > 4*(i-1); --j) { encoded[j] = '0' + v % 10; v /= 10; }
+          }
+          auto call = id(weekly_plan).make_call();
+          call.set_value(encoded);
+          call.perform();
+          if (id(weekly_plan).state != encoded) {
+            id(editor_status).publish_state("Update not confirmed. Check schedule");
+            id(weekly_enabled).publish_state(id(week_store)[0] == 1);
+            return;
+          }
+          const char *messages[] = {"Saved in time order", "Window removed", "Copied to weekdays",
+            "Copied to weekend", "Copied to every day", "Schedule enabled", "Schedule paused"};
+          id(editor_status).publish_state(messages[op]);
+
+  - id: publish_week
+    then:
+      - lambda: |-
+          const auto &week = id(week_store);
+          std::string encoded(225, '0');
+          encoded[0] = week[0] == 1 ? '1' : '0';
+          for (int i = 1; i <= 56; i++) {
+            int n = week[i];
+            for (int j = 4 * i; j > 4 * (i - 1); --j) {
+              encoded[j] = '0' + n % 10;
+              n /= 10;
+            }
+          }
+          id(weekly_plan).publish_state(encoded);
+          id(weekly_enabled).publish_state(week[0] == 1);
+          id(load_editor).execute();
+
+  - id: begin_run
+    parameters:
+      kind: int
+      seconds: int
+    then:
+      - lambda: |-
+          auto &r = id(heat_record);
+          if (r[0] == 1 || r[0] == 14 || id(stop_reason)) return;
+          const uint32_t now = millis();
+          // Do not take over a regular relay session, clear a trip, or start blind.
+          if (id(overload_latched) || id(relay_main).state || id(desired_on) ||
+              id(drive_relay).is_running() || !id(meter_valid) ||
+              now - id(meter_at) >= ${meter_timeout_seconds}000UL ||
+              !(id(power_id).state < ${low_watts} && id(current_id).state < 0.5f) ||
+              seconds < 1 || seconds > (kind == 2 ? 86400 : 14400) || (kind == 0 && seconds < 900)) {
+            r[0] = 9;
+            ++r[1];
+            id(heat_once).publish_state(false);
+            id(publish_heat_stats).execute();
+            return;
+          }
+          id(run_kind) = kind;
+          id(heat_started) = now;
+          id(heat_max_ms) = static_cast<uint32_t>(seconds) * 1000UL;
+          id(high_since) = id(low_since) = 0;
+          id(heat_confirmed) = false;
+          r[0] = 1;
+          heat_record->update();
+          if (!global_preferences->sync()) {
+            r[0] = 10;
+            ++r[1];
+            heat_record->update();
+            id(publish_heat_stats).execute();
+            id(heat_once).publish_state(false);
+            return;
+          }
+          id(heat_stage).publish_state(kind == 0 ? "Waiting for draw" : (kind == 1 ? "Timed heating" : "Weekly schedule"));
+          id(minutes_left).publish_state((seconds + 59) / 60);
+          id(heat_once).publish_state(kind == 0);
+          id(relay_main).turn_on();
+
+  - id: cancel_queue
+    then:
+      - lambda: |-
+          auto &r = id(heat_record);
+          if (r[0] != 14) return;
+          r[0] = 6;
+          ++r[1];
+          heat_record->update();
+          global_preferences->sync();
+          id(minutes_left).publish_state(0);
+          id(heat_stage).publish_state("Idle");
+          id(publish_heat_stats).execute();
+
+  - id: plan_run
+    parameters:
+      kind: int
+    then:
+      - lambda: |-
+          auto &r = id(heat_record);
+          if (r[0] == 1 || r[0] == 14 || id(stop_reason)) return;
+          const float duration = kind ? id(run_minutes).state : id(once_limit).state;
+          const float delay_m = id(delay_minutes).state;
+          const int when = id(start_when).active_index().value_or(99);
+          const auto clock_now = id(plug_time).now();
+          if (!(duration >= (kind ? 1 : 15) && duration <= 240) ||
+              (when == 1 && (!clock_now.is_valid() || !id(chosen_time).has_state())) ||
+              (when == 2 && !(delay_m >= 1 && delay_m <= 1440)) || when > 2) {
+            r[0] = 15;
+            ++r[1];
+            id(publish_heat_stats).execute();
+            return;
+          }
+          const int seconds = static_cast<int>(duration * 60.0f);
+          if (when == 0) {
+            id(begin_run).execute(kind, seconds);
+            return;
+          }
+          if (id(overload_latched) || id(relay_main).state || id(desired_on) ||
+              id(drive_relay).is_running()) {
+            r[0] = 9;
+            ++r[1];
+            id(publish_heat_stats).execute();
+            return;
+          }
+          // Snapshot the requested local time into a monotonic delay. South Africa has no DST.
+          int wait_s;
+          if (when == 1) {
+            wait_s = (id(chosen_time).hour - clock_now.hour) * 3600 +
+                     (id(chosen_time).minute - clock_now.minute) * 60 +
+                     id(chosen_time).second - clock_now.second;
+            if (wait_s <= 0) wait_s += 86400;
+          } else {
+            wait_s = static_cast<int>(delay_m * 60.0f);
+          }
+          id(queued_at) = millis();
+          id(wait_ms) = static_cast<uint32_t>(wait_s) * 1000UL;
+          id(run_kind) = kind;
+          id(queued_seconds) = seconds;
+          r[0] = 14;
+          heat_record->update();
+          if (!global_preferences->sync()) {
+            r[0] = 10;
+            ++r[1];
+            heat_record->update();
+            id(publish_heat_stats).execute();
+            return;
+          }
+          id(minutes_left).publish_state((wait_s + 59) / 60);
+          id(heat_stage).publish_state(kind ? "Queued - timed" : "Queued - Heat Once");
+
+  - id: publish_heat_stats
+    then:
+      - lambda: |-
+          const auto &r = id(heat_record);
+          if (r[0] == 1 || r[0] == 14) return;
+          const char *result = "Idle";
+          switch (r[0]) {
+            case 2: result = "Power dropped after heating"; break;
+            case 3: result = "No sustained heating detected"; break;
+            case 4: result = "Time limit reached"; break;
+            case 5: result = "Meter or supply reading invalid"; break;
+            case 6: result = "Cancelled"; break;
+            case 7: result = "Overload trip"; break;
+            case 8: result = "Interrupted by restart"; break;
+            case 9: result = "Start refused - check relay, trip and meter"; break;
+            case 10: result = "Start refused - storage error"; break;
+            case 12: result = "Timed run ended"; break;
+            case 13: result = "Weekly window ended"; break;
+            case 15: result = "Start refused - check clock or times"; break;
+            case 11: result = "Unexpected power draw"; break;
+          }
+          // Sequence keeps consecutive identical results distinguishable in HA.
+          if (r[1]) id(heat_report).publish_state(str_sprintf("#%u %s", (unsigned)r[1], result));
+          else id(heat_report).publish_state("Idle");
+
+  - id: end_heat
+    parameters:
+      reason: int
+    then:
+      - lambda: |-
+          if (id(heat_record)[0] != 1 || id(stop_reason)) return;
+          id(stop_reason) = reason;
+          id(relay_main).turn_off();
+
+  - id: heat_sample
+    parameters:
+      watts: float
+    then:
+      - lambda: |-
+          // BL0942 sends voltage, current and power in that order per frame.
+          const uint32_t now = millis();
+          const uint32_t gap = now - id(meter_at);
+          id(meter_at) = now;
+          const float amps = id(current_id).state, v = id(voltage_id).state;
+          id(meter_valid) = std::isfinite(watts) && std::isfinite(amps) && amps >= 0 &&
+                            v >= 180 && v <= 270;
+          const bool high = watts >= ${rated_watts} * 0.60f && amps >= 7.0f;
+          const bool low = watts < ${low_watts} && amps < 0.5f;
+          if (id(heat_record)[0] != 1 || id(stop_reason)) return;
+          if (!id(meter_valid) || gap >= ${meter_timeout_seconds}000UL) {
+            id(end_heat).execute(5);
+            return;
+          }
+          if (now - id(heat_started) >= id(heat_max_ms)) {
+            id(end_heat).execute(id(run_kind) == 0 ? 4 : (id(run_kind) == 1 ? 12 : 13));
+            return;
+          }
+          // Only Heat Once stops the relay on thermostat cut-out.
+          if (id(run_kind) != 0) return;
+          if (!id(relay_main).state) return;
+          if (gap > 5000UL) id(high_since) = id(low_since) = 0;
+          if (!id(heat_confirmed)) {
+            if (!high) { id(high_since) = 0; return; }
+            if (!id(high_since)) id(high_since) = now;
+            if (now - id(high_since) < ${confirm_heat_seconds}000UL) return;
+            id(heat_confirmed) = true;
+            id(heat_stage).publish_state("Heating");
+          }
+          if (high || low) id(last_clear_sample) = now;
+          if (!low) {
+            if (id(low_since)) id(heat_stage).publish_state("Heating");
+            id(low_since) = 0;
+            return;
+          }
+          if (!id(low_since)) {
+            id(low_since) = now;
+            id(heat_stage).publish_state("Confirming drop");
+          }
+          if (now - id(low_since) >= ${confirm_idle_seconds}000UL) id(end_heat).execute(2);
+
+  # Separate script so a new switch command cannot cancel the coil-off action.
+  # Finish the 50 ms pulse, release both pins, then process the latest request.
+  - id: drive_relay
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: 'return id(command_pending);'
+          then:
+            - lambda: |-
+                id(command_pending) = false;
+                id(pulse_target) = id(desired_on);
+                if (id(pulse_target)) id(relay_on_pulse).turn_on();
+                else id(relay_off_pulse).turn_on();
+            - delay: 50ms
+            - switch.turn_off: relay_on_pulse
+            - switch.turn_off: relay_off_pulse
+            - lambda: |-
+                const bool target = id(pulse_target);
+                const bool changed = (target != id(last_relay_state));
+                id(last_relay_state) = target;
+                if (target && !id(command_pending)) id(overload_latched) = false;
+                id(relay_main).publish_state(target);
+                // Report outcomes only after the OFF coil has been released.
+                if (!target && id(stop_reason)) {
+                  auto &r = id(heat_record);
+                  r[0] = id(stop_reason);
+                  ++r[1];
+                  id(stop_reason) = 0;
+                  heat_record->update();
+                  last_relay_state->update();
+                  if (!global_preferences->sync()) ESP_LOGW("heat", "Result persistence failed");
+                  id(heat_once).publish_state(false);
+                  id(minutes_left).publish_state(0);
+                  id(heat_stage).publish_state("Idle");
+                  id(publish_heat_stats).execute();
+                }
+                if (changed || id(overload_latched)) {
+                  last_relay_state->update();
+                  overload_latched->update();
+                  overload_count->update();
+                  if (!global_preferences->sync()) ESP_LOGW("relay", "Failed to persist relay state");
+                }
+            - delay: 50ms
+
+  # A normal current sample cancels a pending trip. Loss of meter data after
+  # a high reading leaves the timer running. Software is supplementary only.
+  - id: overload_timer
+    mode: single
+    then:
+      - delay: 5s
+      - lambda: |-
+          if (!id(overload_latched)) {
+            id(overload_latched) = true;
+            ++id(overload_count);
+            id(trip_counter).publish_state(id(overload_count));
+          }
+          id(relay_main).turn_off();
+          ESP_LOGW("meter", "Current limit exceeded. OFF requested");
+
+# Apply all four saved calibration values before meter setup. Its setters
+# update live readings without calling setup() again and resetting the chip.
+number:
+  - platform: template
+    id: run_minutes
+    name: "Heat For Minutes"
+    mode: box
+    unit_of_measurement: min
+    optimistic: true
+    restore_value: true
+    min_value: 1
+    max_value: 240
+    step: 1
+    initial_value: 45
+  - platform: template
+    id: delay_minutes
+    name: "Start Delay"
+    mode: box
+    unit_of_measurement: min
+    optimistic: true
+    restore_value: true
+    min_value: 1
+    max_value: 1440
+    step: 1
+    initial_value: 30
+  - platform: template
+    id: once_limit
+    name: "Heat Once Limit"
+    unit_of_measurement: min
+    icon: mdi:timer-outline
+    optimistic: true
+    restore_value: true
+    initial_value: 180
+    min_value: 15
+    max_value: 240
+    step: 15
+    mode: box
+
+  - platform: template
+    id: voltage_reference_number
+    name: "Voltage Reference"
+    optimistic: true
+    min_value: 1000
+    max_value: 20000
+    step: 0.001
+    unit_of_measurement: counts/V
+    initial_value: ${voltage_reference}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(power_sensor).set_voltage_reference(x);
+
+  - platform: template
+    id: current_reference_number
+    name: "Current Reference"
+    optimistic: true
+    min_value: 10000
+    max_value: 500000
+    step: 0.001
+    unit_of_measurement: counts/A
+    initial_value: ${current_reference}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(power_sensor).set_current_reference(x);
+
+  - platform: template
+    id: power_reference_number
+    name: "Power Reference"
+    optimistic: true
+    min_value: 100
+    max_value: 1000
+    step: 0.1
+    unit_of_measurement: counts/W
+    initial_value: ${power_reference}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(power_sensor).set_power_reference(x);
+
+  - platform: template
+    id: energy_reference_number
+    name: "Energy Reference"
+    optimistic: true
+    min_value: 1000
+    max_value: 10000
+    step: 0.1
+    unit_of_measurement: counts/kWh
+    initial_value: ${energy_reference}
+    restore_value: true
+    entity_category: config
+    disabled_by_default: true
+    mode: box
+    on_value:
+      then:
+        - lambda: |-
+            id(power_sensor).set_energy_reference(x);
+
+sensor:
+  - platform: template
+    id: minutes_left
+    name: "Minutes Remaining"
+    unit_of_measurement: min
+    device_class: duration
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: bl0942
+    id: power_sensor
+    uart_id: uart_bus
+    setup_priority: 740
+    update_interval: ${meter_interval}
+    voltage_reference: ${voltage_reference}
+    current_reference: ${current_reference}
+    power_reference: ${power_reference}
+    energy_reference: ${energy_reference}
+    line_frequency: 50Hz
+    voltage:
+      name: "Voltage"
+      id: voltage_id
+      icon: mdi:sine-wave
+    current:
+      name: "Current"
+      id: current_id
+      on_value:
+        - lambda: |-
+            if (!std::isfinite(x)) return;
+            if (x > ${current_limit}) {
+              if (!id(overload_timer).is_running()) id(overload_timer).execute();
+            } else {
+              id(overload_timer).stop();
+            }
+    power:
+      name: "Power"
+      id: power_id
+      icon: mdi:power
+      filters:
+        - multiply: -1.0
+        - lambda: 'return x < ${minimum_watts} ? 0.0f : x;'
+      on_value:
+        - lambda: 'id(heat_sample).execute(x);'
+    energy:
+      # BL0942 already returns kWh. This counter resets on meter setup.
+      name: "Energy"
+      id: energy
+      unit_of_measurement: kWh
+      accuracy_decimals: 3
+      icon: mdi:lightning-bolt
+    frequency:
+      name: "Grid Frequency"
+      entity_category: diagnostic
+      disabled_by_default: true
+
+  # Keep the original name for HA history. This reading resets at midnight.
+  - platform: total_daily_energy
+    name: "Total Energy"
+    id: daily_energy_sum
+    power_id: power_id
+    time_id: plug_time
+    restore: true
+    filters:
+      - multiply: 0.001  # Wh to kWh for the integral of Power in watts
+    unit_of_measurement: kWh
+    icon: mdi:lightning-bolt-circle
+    accuracy_decimals: 3
+
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+  - platform: uptime
+    name: "Uptime Sensor"
+    id: uptime_sensor
+    update_interval: 60s
+    internal: true
+
+  - platform: template
+    id: trip_counter
+    name: "Overload Trips"
+    entity_category: diagnostic
+    state_class: total_increasing
+    accuracy_decimals: 0
+    update_interval: never
+
+  # GPIO34 has no verified temperature curve. Expose voltage only, on request.
+  - platform: adc
+    pin: ${ntc_pin}
+    name: "Internal Temperature Sensor Voltage"
+    attenuation: auto
+    update_interval: 60s
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 3
+
+# The schedule editor is shared between dashboard viewers.
+text_sensor:
+  - platform: template
+    name: "Schedule Editor Status"
+    id: editor_status
+    icon: mdi:calendar-edit
+    update_interval: never
+  - platform: template
+    name: "Schedule Clock"
+    id: schedule_clock
+    icon: mdi:clock-check-outline
+    update_interval: 10s
+    lambda: |-
+      auto t = id(plug_time).now();
+      if (!t.is_valid()) return {"Waiting for time"};
+      return {t.strftime("%a %H:%M")};
+  - platform: template
+    id: heat_stage
+    name: "Heat Once Stage"
+    icon: mdi:water-boiler
+    update_interval: never
+  - platform: template
+    id: heat_report
+    name: "Heat Once Result"
+    icon: mdi:clipboard-check-outline
+    update_interval: never
+
+  - platform: template
+    name: "Local Date"
+    id: local_date
+    update_interval: 30s
+    lambda: |-
+      auto t = id(plug_time).now();
+      if (!t.is_valid()) return {"Unset"};
+      return {t.strftime("%Y-%m-%d")};
+
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+      entity_category: diagnostic
+
+  - platform: wifi_info
+#     ip_address:
+#       name: "IP Address"
+#       id: wifi_ip_address
+#       icon: mdi:ip-network
+#       entity_category: diagnostic
+#     ssid:
+#       name: "Connected SSID"
+#       id: wifi_connected_ssid
+#       icon: mdi:wifi-strength-2
+#       entity_category: diagnostic
+    mac_address:
+      name: "Mac Address"
+      id: wifi_mac_address
+      icon: mdi:network-pos
+      entity_category: diagnostic
+
+
+  # Optional last restart timestamp. Also enable on_time_sync below.
+#   - platform: template
+#     name: "Last Restart"
+#     id: device_last_restart
+#     icon: mdi:clock
+#     entity_category: diagnostic
+
+  # Formatted uptime
+  - platform: template
+    name: "Uptime"
+    id: device_uptime
+    entity_category: diagnostic
+    lambda: |-
+      if (!std::isfinite(id(uptime_sensor).state)) return {"Starting up"};
+      int seconds = static_cast<int>(id(uptime_sensor).state);
+      int days = seconds / 86400;
+      seconds %= 86400;
+      int hours = seconds / 3600;
+      seconds %= 3600;
+      int minutes = seconds / 60;
+      seconds %= 60;
+
+      if (days > 3650) {
+        return {"Starting up"};
+      } else if (days > 0) {
+        return {str_sprintf("%dd %dh %dm %ds", days, hours, minutes, seconds)};
+      } else if (hours > 0) {
+        return {str_sprintf("%dh %dm %ds", hours, minutes, seconds)};
+      } else if (minutes > 0) {
+        return {str_sprintf("%dm %ds", minutes, seconds)};
+      } else {
+        return {str_sprintf("%ds", seconds)};
+      }
+    icon: mdi:clock-start
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: ${button_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+    id: relay_button
+    name: "Power Button"
+    disabled_by_default: true
+    filters:
+      - delayed_on_off: 50ms
+    on_multi_click:
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 200ms
+        then:
+          - switch.toggle: relay_main
+      # Hold 10s and release for a 5-minute open recovery AP, without a factory reset.
+      - timing:
+          - ON for at least 10s
+          - OFF for at least 200ms
+        then:
+          - if:
+              condition:
+                lambda: 'return !ota::UpdateLock::any_held();'
+              then:
+                - script.execute: recovery_window
+
+button:
+  - platform: template
+    name: "Run Heat Once"
+    icon: mdi:water-boiler
+    on_press:
+      - lambda: 'id(plan_run).execute(0);'
+  - platform: template
+    name: "Heat For"
+    icon: mdi:timer-play-outline
+    on_press:
+      - lambda: 'id(plan_run).execute(1);'
+  - platform: template
+    name: "Cancel Run"
+    icon: mdi:stop-circle-outline
+    on_press:
+      - lambda: |-
+          if (id(heat_record)[0] == 14) id(cancel_queue).execute();
+          else if (id(heat_record)[0] == 1 && !id(stop_reason)) id(relay_main).turn_off();
+  - platform: template
+    name: "Save Window"
+    icon: mdi:content-save
+    on_press:
+      - lambda: 'id(edit_week).execute(0);'
+  - platform: template
+    name: "Remove Window"
+    icon: mdi:delete-outline
+    on_press:
+      - lambda: 'id(edit_week).execute(1);'
+  - platform: template
+    name: "Copy Weekdays"
+    icon: mdi:calendar-week
+    on_press:
+      - lambda: 'id(edit_week).execute(2);'
+  - platform: template
+    name: "Copy Weekend"
+    icon: mdi:calendar-weekend
+    on_press:
+      - lambda: 'id(edit_week).execute(3);'
+  - platform: template
+    name: "Copy Every Day"
+    icon: mdi:calendar-multiple
+    on_press:
+      - lambda: 'id(edit_week).execute(4);'
+  - platform: factory_reset
+    id: device_Reset
+    name: "Reset to Factory Default Settings"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: restart
+    id: device_restart
+    name: "Restart"
+    entity_category: diagnostic
+  - platform: safe_mode
+    id: device_safe_mode
+    name: "Safe Mode"
+    entity_category: config
+
+# Both sources set the same local system clock. HA remains optional.
+time:
+  - platform: sntp
+    id: network_clock
+    timezone: "${timezone}"
+    update_interval: 6h
+    servers:
+      - "0.pool.ntp.org"
+      - "1.pool.ntp.org"
+      - "2.pool.ntp.org"
+  - platform: homeassistant
+    id: plug_time
+    timezone: "${timezone}"
+
+    # Optional. Enable with the Last Restart template above, under the active time source.
+#     on_time_sync:
+#       then:
+#         - if:
+#             condition:
+#               lambda: 'return !id(device_last_restart).has_state();'
+#             then:
+#               - text_sensor.template.publish:
+#                   id: device_last_restart
+#                   state: !lambda |-
+#                     const auto boot = id(plug_time).now().timestamp - millis() / 1000;
+#                     return ESPTime::from_epoch_local(boot).strftime("%a %d %b %Y - %I:%M:%S %p");
+
+substitutions:
+  name: "geyser-controller-west"
+  friendly_name: "Geyser Controller - West"
+  timezone: "Africa/Johannesburg"
+  meter_interval: 2s
+  # Original SmartPad software limit. Verify against the actual installation.
+  current_limit: "63"
+  # Heat Once uses 60% of this reference. The observed load was about 2315 W.
+  rated_watts: "3000"
+  low_watts: "100"
+  confirm_heat_seconds: "30"
+  confirm_idle_seconds: "60"
+  start_timeout_seconds: "120"
+  meter_timeout_seconds: "10"
+  minimum_watts: "3.0"
+  voltage_reference: "16035.620"
+  current_reference: "119246.898"
+  power_reference: "298.8"
+  energy_reference: "2564.6"
+  pulse_on_pin: GPIO2
+  pulse_off_pin: GPIO12
+  status_led_pin: GPIO15
+  relay_led_pin: GPIO5
+  button_pin: GPIO0
+  uart_tx: GPIO14
+  uart_rx: GPIO13
+  ntc_pin: GPIO34
+
+  # Local dashboard. This is JavaScript source, not a YAML include.
+  # The urlencode filter protects quotes, line breaks, Unicode and HTML metacharacters.
+  geyser_ui: |-
+    /* West geyser weekly editor. No imports, external services or private HA APIs. */
+    (() => {
+      const tag = "geyser-week-card";
+      if (customElements.get(tag)) return;
+      const days = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+      const modes = ["Restore Previous State","Always Off","Always On"];
+      const pad = n => String(n).padStart(2,"0");
+      const clock = n => Number.isInteger(n) ? pad(Math.floor(n/60))+":"+pad(n%60) : "";
+      const parse = s => /^\d\d:\d\d$/.test(s) ? Number(s.slice(0,2))*60+Number(s.slice(3)) : NaN;
+      const check = week => {
+        for (let d=0; d<7; ++d) {
+          const slots = week[d].map(x=>x.slice()).sort((a,b)=>a[0]-b[0]);
+          if (slots.length>4) return days[d]+" accepts up to four windows.";
+          let last = -1;
+          for(const [a,b] of slots) {
+            if (!Number.isInteger(a)||!Number.isInteger(b)||a<0||b>1440||a>=b)
+              return days[d]+": choose a start and a later stop on the same day.";
+            if (a<=last) return days[d]+": leave a gap between windows.";
+            last=b;
+          }
+        }
+        return "";
+      };
+      function encode(week,enabled) {
+        if (check(week)) return null;
+        return (enabled?"1":"0")+week.map(slots=>slots.slice().sort((a,b)=>a[0]-b[0])
+          .flat().map(v=>String(v).padStart(4,"0")).join("").padEnd(32,"0")).join("");
+      }
+      function decode(value) {
+        if(!/^[01]\d{224}$/.test(value)) return null;
+        const week=days.map((_,d)=>{
+          const slots=[];
+          for(let i=1+d*32;i<33+d*32;i+=8) {
+            const a=Number(value.slice(i,i+4)),b=Number(value.slice(i+4,i+8));
+            if(a||b) slots.push([a,b]);
+          }
+          return slots;
+        });
+        return encode(week,value[0]==="1")===value ? week : null;
+      }
+      const template = `
+        <style>
+        :host{display:block;color:var(--primary-text-color,inherit);--blue:var(--primary-color,#73d1ff);--muted:var(--secondary-text-color,#a8b2bb);--field:color-mix(in srgb,currentColor 8%,transparent);--edge:var(--divider-color,#383c40);font-size:14px;line-height:1.45}
+        *{box-sizing:border-box}ha-card{display:block;padding:16px;border-radius:var(--ha-card-border-radius,16px);background:var(--ha-card-background,var(--card-background-color,#1c1e20));border:1px solid var(--ha-card-border-color,var(--edge))}
+        .row{display:flex;align-items:center;justify-content:space-between;gap:7px}h2{font-weight:600;line-height:1.4;font-size:17px;margin:0}p{font-size:13px;color:var(--muted);margin:5px 0}button,input{min-width:0;font:inherit;cursor:pointer;background:var(--field);border:1px solid transparent;border-radius:10px;color:inherit;padding:9px 7px}button{font-size:13px;font-weight:550}button:hover{border-color:var(--blue)}button:disabled,input:disabled{opacity:.48;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--blue)}
+        [aria-pressed=true]{background:color-mix(in srgb,var(--blue) 20%,transparent);border-color:color-mix(in srgb,var(--blue) 60%,transparent);color:var(--blue)}
+        .axis,#days button{display:grid;grid-template-columns:32px 1fr 36px;gap:6px;align-items:center;text-align:left;padding:0 5px;border:1px solid transparent}
+        .axis{font-size:11px;color:var(--muted);margin-top:14px}.axis div{position:relative;height:16px}.axis span{position:absolute;transform:translateX(-50%)}
+        .axis b,#days b{text-align:right;font-weight:500}#days{display:grid;gap:2px;margin:3px 0 12px}
+        #days button{background:none;height:35px;font-size:12px;user-select:none;-webkit-user-select:none}
+        #days button:hover{background:var(--field)}#days button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 12%,transparent);border-color:color-mix(in srgb,var(--blue) 45%,transparent)}
+        .track,#zoom{position:relative;background:var(--field);height:12px;border-radius:4px}
+        .track:before,#zoom:before{content:"";position:absolute;inset:-3px 0;background:linear-gradient(90deg,var(--edge) 1px,transparent 1px) 0 0/25% 100%;border-right:1px solid var(--edge);pointer-events:none}
+        .block,#focus{position:absolute;top:0;height:100%;min-width:2px;border-radius:4px;background:var(--blue);touch-action:none;cursor:grab}
+        .block{opacity:.76}.block.chosen,.block:hover{opacity:1;box-shadow:0 0 0 1px var(--blue)}.block:after{content:"";position:absolute;inset:-10px -2px}
+        .track .now{position:absolute;width:2px;top:-4px;bottom:-4px;background:#ffbe7b;pointer-events:none}
+        #detail{padding:10px 0 3px}#range{color:var(--blue);font-size:13px;font-weight:600}#zoom{margin:12px 25px 8px;height:30px}
+        #zoom:before{background-size:16.666667% 100%}#focus{border-radius:0;user-select:none;-webkit-user-select:none}
+        #focus span{position:absolute;inset:-5px 100% -5px auto;width:24px;cursor:ew-resize;touch-action:none;display:grid;place-items:center;background:var(--blue);border-radius:8px 0 0 8px;border-right:1px solid #0003}
+        #focus span:last-child{inset:-5px auto -5px 100%;border-radius:0 8px 8px 0;border:0;border-left:1px solid #0003}
+        #focus span:before{content:"";width:3px;height:14px;border-inline:2px solid #083245}
+        #detail .ticks{margin:0 10px}.slot.chosen input{border-color:var(--blue)}.slot.chosen span{color:var(--blue)}#slots{margin-top:4px}
+        #days.busy,#detail.busy{pointer-events:none;opacity:.6}
+        #days.moving .block,#detail.moving #focus{cursor:grabbing}
+        .slot{display:grid;grid-template-columns:1fr 14px 1fr 35px;gap:6px;margin-top:8px;align-items:center}.slot input{font-size:14px;padding:8px 3px;width:100%}.slot button{font-size:19px;line-height:21px}
+
+        .ticks{color:var(--muted);font-size:11px}#copy{margin:12px 0;gap:4px;flex-wrap:wrap}#copy button{font-size:12px;padding:7px;flex:auto}#actions{margin-top:12px}#save{background:var(--blue);color:var(--text-primary-color,#072b3e);flex:2}#undo{flex:1}#add{color:var(--blue);background:transparent;padding:5px 0}
+        #power{margin:11px 0 8px}#power button{flex:1;padding:10px 2px}#feedback,#powerMsg{min-height:18px}#feedback.warn,#powerMsg.warn{color:var(--warning-color,#ffb18a)}.split{border-top:1px solid var(--edge);margin:15px 0}
+        #enabled{appearance:none;width:42px;height:24px;margin:0;border:0;background:#68737c;border-radius:20px;padding:3px}#enabled:checked{background:var(--blue)}#enabled:before{display:block;content:"";width:18px;height:18px;border-radius:50%;background:white}#enabled:checked:before{margin-left:auto}
+        #next{color:var(--blue)}[hidden]{display:none!important}
+        </style>
+        <ha-card>
+          <div class="row"><h2>Weekly schedule</h2><input id="enabled" type="checkbox" aria-label="Enable weekly schedule on save"></div>
+          <p id="next"></p><div class="axis" aria-hidden="true"><b></b><div><span>00</span><span style="left:25%">06</span><span style="left:50%">12</span><span style="left:75%">18</span><span style="left:100%">24</span></div><b>Total</b></div>
+          <div id="days"></div>
+          <div class="row"><strong id="day"></strong><button id="add">+ Add window</button></div>
+          <div id="detail" hidden>
+            <div class="row"><strong id="range"></strong><small id="length"></small></div>
+            <div id="zoom"><div id="focus" data-part="move"><span data-part="start" title="Drag start"></span><span data-part="stop" title="Drag stop"></span></div></div>
+            <div class="row ticks"><span id="low"></span><span id="mid"></span><span id="high"></span></div>
+            <p>Drag a bar to move it or its handles to resize in 5 min steps. Use the fields for exact times. Stop at 00:00 means midnight at the end of the day.</p>
+          </div>
+          <div id="slots"></div>
+          <div class="row" id="copy"><span>Copy to</span><button>Weekdays</button><button>Weekend</button><button>All days</button></div>
+          <div class="row" id="actions"><button id="undo">Discard</button><button id="save">Save schedule</button></div>
+          <p id="feedback" role="status"></p>
+          <div class="split"></div>
+          <h2>Power after restart</h2>
+          <div class="row" id="power"><button>Remember last</button><button>Always off</button><button>Always on</button></div>
+          <p id="powerMsg" role="status"></p>
+          <p>An enabled schedule waits for the clock and meter at startup. Overload trips block scheduled starts.</p>
+        </ha-card>`;
+      class GeyserWeek extends HTMLElement {
+        constructor() {
+          super();
+          this.attachShadow({mode:"open"}).innerHTML=template;
+          this.el=id=>this.shadowRoot.getElementById(id);
+          this.d=0;
+          this.week=days.map(()=>[]);
+          const e=this.el;
+          this.sel=0;
+          e("days").innerHTML=days.map(d=>'<button type="button">'+d.slice(0,3)+'<span class="track"></span><b></b></button>').join("");
+          Array.from(e("days").children).forEach((b,d)=>b.onclick=ev=>{
+            if(this.drag||ev.target.closest(".block"))return;
+            if(this.d!==d){this.d=d;this.sel=0;this.rows()}
+          });
+          for(const id of ["days","detail"]){
+            const root=e(id);
+            root.onpointerdown=ev=>this.begin(ev,root);
+            root.onpointermove=ev=>this.slide(ev);
+            root.onpointerup=ev=>this.finish(ev,false);
+            root.onlostpointercapture=root.onpointercancel=ev=>this.finish(ev,true);
+          }
+          this.onkey=ev=>{if(ev.key==="Escape"&&this.drag)this.finish(this.drag,true)};
+          this.onblur=()=>{if(this.drag)this.finish(this.drag,true)};
+          Array.from(e("power").children).forEach((b,i)=>b.onclick=()=>this.power(modes[i]));
+          Array.from(e("copy").querySelectorAll("button")).forEach((b,i)=>b.onclick=()=>{
+            for(let d=0;d<7;d++)if(i===2||(i===0&&d<5)||(i===1&&d>=5))this.week[d]=this.week[this.d].map(w=>w.slice());
+            this.edit();
+          });
+          e("add").onclick=()=>{
+            if(this.week[this.d].length>=4)return;
+            const a=this.week[this.d];
+            for(const start of [330,1020,720,1200,...Array.from({length:23},(_,i)=>60*i)]) {
+              if(a.every(([s,f])=>f<start||s>start+60)) {
+                const item=[start,start+60];a.push(item);a.sort((x,y)=>x[0]-y[0]);this.sel=a.indexOf(item);this.edit();this.rows();return;
+              }
+            }
+            a.push([NaN,NaN]);this.edit();this.rows();
+          };
+          e("enabled").onchange=()=>this.edit();
+          e("undo").onclick=()=>this.load(this.live);
+          e("save").onclick=()=>this.save();
+          this.rows();
+        }
+        connectedCallback(){
+          window.addEventListener("keydown",this.onkey);window.addEventListener("blur",this.onblur);
+        }
+        disconnectedCallback(){
+          this.onblur();window.removeEventListener("keydown",this.onkey);window.removeEventListener("blur",this.onblur);
+        }
+        draw(today,minute,locked,err){
+          const e=this.el,slots=this.week[this.d];
+          this.sel=Math.max(0,Math.min(this.sel,slots.length-1));
+          for(const id of ["days","detail"]){
+            e(id).classList.toggle("busy",locked);e(id).classList.toggle("moving",!!this.drag);
+          }
+          Array.from(e("days").children).forEach((btn,d)=>{
+            const row=this.week[d],track=btn.firstElementChild;
+            btn.setAttribute("aria-pressed",String(this.d===d));
+            btn.disabled=locked;
+            const labels=[];
+            let total=0;
+            while(track.children.length<row.length+1)track.append(document.createElement("span"));
+            while(track.children.length>row.length+1)track.lastChild.remove();
+            row.forEach(([a,b],i)=>{
+              const bar=track.children[i];
+              bar.hidden=!(a>=0&&a<b&&b<=1440);
+              if(bar.hidden)return;
+              total+=b-a;
+              bar.dataset.d=d;bar.dataset.i=i;
+              bar.className="block"+(this.d===d&&i===this.sel?" chosen":"");
+              bar.title=clock(a)+" – "+clock(b);labels.push(bar.title);
+              bar.style.left=a/14.4+"%";bar.style.width=(b-a)/14.4+"%";
+            });
+            const cursor=track.lastElementChild;
+            cursor.className="now";cursor.hidden=today!==d||!Number.isFinite(minute);
+            if(!cursor.hidden)cursor.style.left=minute/14.4+"%";
+            const label=days[d]+", "+(labels.join(", ")||"No windows");
+            btn.title=label;btn.setAttribute("aria-label",label);
+            btn.lastElementChild.textContent=total?Math.floor(total/60)+":"+pad(total%60):"—";
+          });
+          Array.from(e("slots").children).forEach((r,i)=>r.classList.toggle("chosen",i===this.sel));
+          const pick=slots[this.sel];
+          e("detail").hidden=!pick||!!err;
+          if(e("detail").hidden)return;
+          const [a,b]=pick;
+          if(!this.drag||!this.drag.zoom){
+            this.span=b-a>240?1440:360;
+            this.origin=this.span===1440?0:Math.max(0,Math.min(1080,Math.round(((a+b)/2-180)/60)*60));
+          }
+          const start=this.origin;
+          e("range").textContent=clock(a)+" – "+clock(b);
+          e("length").textContent=(b-a<60?"":Math.floor((b-a)/60)+" h ")+((b-a)%60?(b-a)%60+" min":"");
+          e("focus").style.left=(a-start)*100/this.span+"%";e("focus").style.width=(b-a)*100/this.span+"%";
+          e("low").textContent=clock(start);e("mid").textContent=clock(start+this.span/2);e("high").textContent=clock(start+this.span);
+        }
+        begin(ev,root){
+          if(ev.button!==0||ev.isPrimary===false||this.drag||this.pending||!this.available)return;
+          const el=ev.target.closest(".block,[data-part]");
+          if(!el)return;
+          const zoom=root===this.el("detail");
+          const part=zoom?el.dataset.part:"move";
+          const width=(zoom?this.el("zoom"):el.parentElement).getBoundingClientRect().width;
+          if(!width)return;
+          ev.preventDefault();
+          if(!zoom){
+            this.d=Number(el.dataset.d);this.sel=Number(el.dataset.i);this.rows();
+          }
+          if(check(this.week))return;
+          const row=this.week[this.d],item=row[this.sel],[a,b]=item;
+          let lo=zoom?this.origin:0,hi=zoom?this.origin+this.span:1440;
+          for(const [s,t] of row){
+            if(t<a)lo=Math.max(lo,t+1);
+            if(s>b)hi=Math.min(hi,s-1);
+          }
+          root.setPointerCapture(ev.pointerId);
+          this.drag={pointerId:ev.pointerId,root,zoom,part,x:ev.clientX,scale:(zoom?this.span:1440)/width,item,a,b,lo,hi};
+          this.refresh();
+        }
+        slide(ev){
+          const g=this.drag;
+          if(!g||ev.pointerId!==g.pointerId)return;
+          const {a,b,lo,hi,item,part}=g;
+          const dx=ev.clientX-g.x;
+          if(!g.moved&&Math.abs(dx)<3)return;
+          g.moved=true;
+          const delta=Math.round(dx*g.scale/5)*5;
+          const clamp=(x,l,h)=>Math.max(l,Math.min(x,h));
+          if(part==="start")item[0]=clamp(a+delta,lo,b-1);
+          else if(part==="stop")item[1]=clamp(b+delta,a+1,hi);
+          else{
+            item[0]=clamp(a+delta,lo,hi-(b-a));item[1]=item[0]+b-a;
+          }
+          const inputs=this.el("slots").children[this.sel].querySelectorAll("input");
+          inputs[0].value=clock(item[0]);inputs[1].value=clock(item[1]%1440);
+          this.edit();
+        }
+        finish(ev,cancel){
+          const g=this.drag;
+          if(!g||ev.pointerId!==g.pointerId)return;
+          this.drag=null;
+          if(g.root.hasPointerCapture(g.pointerId))g.root.releasePointerCapture(g.pointerId);
+          if(cancel){g.item[0]=g.a;g.item[1]=g.b}
+          this.edit();this.rows();
+        }
+        setConfig(c) {
+          if(!c.plan||!c.power||!c.clock)throw new Error("Set plan, power and clock entity IDs.");
+          this.cfg=c;
+          if(this.connection)this.hass=this.connection;
+        }
+        getCardSize(){return 9}
+        set hass(h) {
+          this.connection=h;
+          if(!this.cfg)return;
+          const value=h.states[this.cfg.plan]?.state||"";
+          const power=h.states[this.cfg.power]?.state||"";
+          const clockState=h.states[this.cfg.clock]?.state||"";
+          if(value===this.live&&clockState===this.clock&&this.powerValue===power)return;
+          this.powerValue=power;
+          this.clock=clockState;
+          this.live=value;
+          this.available=!!decode(value);
+          if(this.drag&&(!this.available||this.base!==value))this.finish(this.drag,true);
+          if(this.powerWait===power){this.powerWait=null;clearTimeout(this.powerTimer)}
+          if(this.available&&this.pending===value){
+            clearTimeout(this.timer);this.pending=null;this.load(value,"Schedule saved on the controller.");
+          }else if(this.available&&!this.pending&&!this.dirty&&this.base!==value){
+            if(!this.base&&this.today()>=0)this.d=this.today();
+            this.load(value);
+          }else this.refresh();
+        }
+        today(){return days.findIndex(d=>d.slice(0,3)===this.clock?.slice(0,3))}
+        load(value,note=""){
+          const w=decode(value);
+          if(!w)return;
+          this.base=value;this.week=w;this.el("enabled").checked=value[0]==="1";
+          this.dirty=false;this.note=note;this.rows();
+        }
+        edit(){
+          this.note="";this.dirty=encode(this.week,this.el("enabled").checked)!==this.base;this.refresh();
+        }
+        rows(){
+          const e=this.el,d=this.d;
+          e("day").textContent=days[d];const list=e("slots");
+          list.replaceChildren();
+          this.week[d].forEach(([a,b],i)=>{
+            const r=document.createElement("div");r.className="slot";
+            r.innerHTML='<input type="time" required aria-label="Start '+(i+1)+'"><span>–</span><input type="time" required aria-label="Stop '+(i+1)+'"><button aria-label="Remove window '+(i+1)+'">×</button>';
+            [a,b].forEach((v,j)=>{const f=r.children[2*j];f.value=clock(v%1440);f.onfocus=()=>{this.sel=i;this.refresh()};f.oninput=()=>{const m=parse(f.value);this.week[d][i][j]=j===1&&m===0?1440:m;this.edit()}});
+            r.children[3].onclick=()=>{this.week[d].splice(i,1);this.edit();this.rows()};
+            list.appendChild(r);
+          });
+          if(!this.week[d].length)list.innerHTML="<p>Choose a day and add a window to start.</p>";
+          this.refresh();
+        }
+        refresh(){
+          const e=this.el,locked=!this.available||!!this.pending;
+          const busy=locked||!!this.drag;
+          const conflict=this.available&&this.base!==this.live&&this.dirty;
+          const err=check(this.week);
+          e("enabled").disabled=busy;
+          e("add").disabled=busy||this.week[this.d].length>=4;
+          for(const b of e("copy").querySelectorAll("button"))b.disabled=busy||!!err;
+          for(const b of e("slots").querySelectorAll("button,input"))b.disabled=busy;
+          e("undo").disabled=busy||!this.dirty;
+          e("save").disabled=busy||!!err||conflict||!this.dirty;
+          e("feedback").className=err||conflict||!this.available?"warn":"";
+          e("feedback").textContent=!this.available?"Schedule unavailable. Check controller and entity ID.":conflict?"Changed elsewhere. Discard to reload the latest week.":this.pending?"Waiting for controller…":err||this.note||(this.dirty?"Unsaved changes. Save applies the entire week.":"Up to four windows per day. An enabled week resumes after clock sync.");
+          const t=this.today(),m=parse(this.clock?.slice(4));
+          this.draw(t,m,locked,err);
+          let next="No windows set";
+          if(t>=0&&Number.isFinite(m)){
+            for(let i=0;i<=7;i++){
+              const d=(t+i)%7,w=this.week[d].slice().sort((a,b)=>a[0]-b[0]).find(([a])=>i||a>m);
+              if(w){next="Next window · "+days[d].slice(0,3)+" "+clock(w[0])+" – "+clock(w[1]);break}
+            }
+          }else next="Waiting for controller time";
+          e("next").textContent=!this.available?"Offline":this.dirty?"Editing · "+(e("enabled").checked?"enabled":"paused"):e("enabled").checked?next:"Schedule paused";
+          const mode=modes.indexOf(this.powerValue);
+          Array.from(e("power").children).forEach((b,i)=>{b.setAttribute("aria-pressed",String(mode===i));b.disabled=mode<0||!!this.powerWait});
+          e("powerMsg").className=mode===2||this.powerError?"warn":"";
+          e("powerMsg").textContent=this.powerError||(this.powerWait?"Waiting for controller…":mode<0?"Power setting unavailable. Check the entity ID.":["Restores the last relay command when scheduling is paused.","Leaves the relay off at boot when scheduling is paused.","Turns the relay on at boot when scheduling is paused."][mode]);
+        }
+        async save(){
+          if(this.el("save").disabled)return;
+          const value=encode(this.week,this.el("enabled").checked);
+          if(!value||this.live!==this.base)return;
+          this.pending=value;this.refresh();
+          const fail=()=>{if(this.pending===value){this.pending=null;this.note="Save unconfirmed. Check the connection and retry.";this.refresh()}};
+          this.timer=setTimeout(fail,10000);
+          try{await this.connection.callService("text","set_value",{entity_id:this.cfg.plan,value})}catch{clearTimeout(this.timer);fail()}
+        }
+        async power(option){
+          if(!modes.includes(option)||this.powerWait||option===this.powerValue||!modes.includes(this.powerValue))return;
+          if(option===modes[2]&&!window.confirm("Enable Always on? The geyser can switch on following a power cut, outside weekly windows."))return;
+          this.powerWait=option;this.powerError="";this.refresh();
+          const fail=()=>{if(this.powerWait===option){this.powerWait=null;this.powerError="Power setting unconfirmed. Check the controller.";this.refresh()}};
+          this.powerTimer=setTimeout(fail,10000);
+          try{await this.connection.callService("select","select_option",{entity_id:this.cfg.power,option})}catch{clearTimeout(this.powerTimer);fail()}
+        }
+      }
+      customElements.define(tag,GeyserWeek);
+    })();
+
+
+    /* A single panel for the embedded ESPHome web page and Home Assistant. */
+    (() => {
+      "use strict";
+      const tag="west-geyser-panel";
+      if(customElements.get(tag))return;
+      const entities={
+        relay:"switch/Main Relay",night:"switch/Night Mode",stage:"text_sensor/Heat Once Stage",
+        result:"text_sensor/Heat Once Result",left:"sensor/Minutes Remaining",clock:"text_sensor/Schedule Clock",
+        date:"text_sensor/Local Date",plan:"text/Weekly Plan",powerMode:"select/Power On State",
+        when:"select/Start When",at:"time/Start Time",delay:"number/Start Delay",
+        duration:"number/Heat For Minutes",limit:"number/Heat Once Limit",
+        once:"button/Run Heat Once",timed:"button/Heat For",cancel:"button/Cancel Run",
+        power:"sensor/Power",current:"sensor/Current",voltage:"sensor/Voltage",frequency:"sensor/Grid Frequency",
+        today:"sensor/Total Energy",energy:"sensor/Energy",
+        trips:"sensor/Overload Trips",
+        reason:"text_sensor/Reset Reason",uptime:"text_sensor/Uptime",rssi:"sensor/WiFi Signal",mac:"text_sensor/Mac Address",
+        restart:"button/Restart",safe:"button/Safe Mode",bootstrap:"text/Clock Bootstrap",
+        vref:"number/Voltage Reference",iref:"number/Current Reference",pref:"number/Power Reference",eref:"number/Energy Reference"
+      };
+      const refs={vref:["Voltage",1000,20000,.001],iref:["Current",10000,500000,.001],pref:["Power",100,1000,.1],eref:["Energy",1000,10000,.1]};
+      const has=v=>v!=null&&v!==""&&!["unavailable","unknown","nan","none"].includes(String(v).toLowerCase());
+      const positive=v=>["true","on","1"].includes(String(v).toLowerCase());
+      const format=(v,unit="",dec=0)=>has(v)&&Number.isFinite(+v)?Number(v).toLocaleString("en-GB",{minimumFractionDigits:dec,maximumFractionDigits:dec})+unit:"—";
+      const text=v=>has(v)?String(v):"—";
+      const style=`
+      :host{display:block;--dim:var(--secondary-text-color,#a8b2bb);--blue:var(--primary-color,#73d1ff);--edge:var(--divider-color,#383c40);--well:color-mix(in srgb,currentColor 8%,transparent);color:var(--primary-text-color,#eff4f7);font:14px/1.46 var(--primary-font-family,system-ui);container-type:inline-size;font-variant-numeric:tabular-nums}
+      *{box-sizing:border-box}h1,h2,p{margin:0}h1{font-size:22px;letter-spacing:-.5px}h2{font-size:17px;font-weight:600}.row{display:flex;align-items:center;justify-content:space-between;gap:8px}p,small{font-size:13px;color:var(--dim)}small{display:block}header{padding:4px 2px 15px}.status{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px}.status:before{content:"";width:7px;height:7px;border-radius:50%;background:var(--warning-color,#e79360)}.status.ok:before{background:#54c997}.right{text-align:right}
+      .layout{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+      .box{background:var(--ha-card-background,var(--card-background-color,#1c1e20));border:1px solid var(--ha-card-border-color,var(--edge));border-radius:var(--ha-card-border-radius,16px);padding:16px;min-width:0}
+      button,input,select{background:var(--well);color:inherit;border:1px solid transparent;min-width:0;border-radius:10px;padding:10px;font-size:14px;font-family:inherit}button,select,summary{cursor:pointer}button{font-weight:550}button:hover{border-color:var(--blue)}button:disabled,input:disabled,select:disabled{opacity:.47;cursor:default}button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--blue)}
+      [hidden]{display:none!important}.full{width:100%}.sp{margin-top:13px}.line{border-top:1px solid var(--edge);margin:15px 0}.primary{background:var(--blue);color:var(--text-primary-color,#072b3e)}.stop{background:#6b312b;color:#ffd3c4}.muted{color:var(--dim)}.warn{color:var(--warning-color,#ffbd8e)}.key{font-size:21px;letter-spacing:-.4px;font-weight:600}
+      .badge{display:grid;place-items:center;background:var(--well);border-radius:50%;padding:11px;color:var(--dim)}.badge.live{background:#50301d;color:#ffc48c}.badge.pending{background:#173f50;color:#83d5f6}
+      .stats b{font-size:17px;font-weight:600}.choices{display:flex;gap:5px}.choices button{flex:1;padding:10px 3px;font-size:13px}
+      [aria-pressed=true]{background:color-mix(in srgb,var(--blue) 18%,transparent);color:var(--blue);border-color:color-mix(in srgb,var(--blue) 50%,transparent)}.field input{width:121px;text-align:center;padding:8px 4px}#flash{min-height:18px;margin-top:8px}.spaced{margin-bottom:8px}
+      summary{font-weight:550}summary::marker{color:var(--dim)}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0}dt{color:var(--dim)}dd{margin:0;text-align:right;overflow-wrap:anywhere}#result{overflow-wrap:anywhere}#night{accent-color:var(--blue);width:22px;height:22px}.tiny{font-size:12px;padding:7px}.dimmed{opacity:.55}.cal input{width:115px;padding:7px}#cal input{font-size:13px}
+      @container(min-width:760px){.layout{grid-template-columns:1fr 1fr}}
+      @container(max-width:369px){.box{padding:12px}.stats b{font-size:15px}.key{font-size:18px}.choices button{font-size:12px}.field input{width:106px}.badge{padding:8px}h1{font-size:19px}h2{font-size:15px}}
+      `;
+      const body=`
+        <header class="row"><div><h1 id="title">West geyser</h1><span class="status" id="link">Connecting</span></div><div class="right"><b id="clock">—</b><small id="date">SAST</small></div></header>
+        <div class="layout"><section class="col">
+          <div class="box">
+            <div class="row"><div class="row"><span class="badge" id="icon"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="5" y="2" rx="6" width="14" height="18"/><path d="M9 20v2m6-2v2M9 14q1-2 3 0t3 0M12 6v3"/></svg></span><div><h2 id="stage">—</h2><p id="subtitle"></p></div></div>
+            <div class="right"><div class="key" id="watts">—</div><p id="amps">—</p></div></div>
+            <button class="stop full sp" id="cancel" hidden>Cancel run</button>
+            <div class="line"></div>
+            <div class="row stats"><small>Today</small><b id="today"></b></div>
+            <div class="line"></div>
+            <small>Last result</small><div id="result" role="status">—</div>
+            <div id="sync" hidden><p class="warn sp">Weekly starts and clock-time reservations need the correct time.</p><button class="full sp" id="setclock">Set clock from this device</button></div>
+          </div>
+          <div class="box"><h2>One-off heating</h2>
+            <div class="choices sp" id="type"><button>Heat Once</button><button>Heat For</button></div>
+            <p class="sp" id="desc"></p>
+            <label class="field row sp"><span id="durationName">Minutes</span><input type="number" id="minutes" required></label>
+            <div class="choices sp" id="presets"></div>
+            <div class="line"></div>
+            <div class="choices" id="when"><button>Now</button><button>At time</button><button>After delay</button></div>
+            <div id="atRow" hidden><label class="field row sp">Start time · SAST<input id="at" type="time" required></label></div>
+            <div id="delayRow" hidden><label class="field row sp">Start in minutes<input id="delay" type="number" min="1" max="1440" step="1" required></label></div>
+            <p class="sp" id="summary"></p><button class="primary full sp" id="go" disabled>Start</button>
+            <p class="warn" id="flash" role="status"></p>
+          </div>
+          <div class="box"><div class="row"><h2>Main relay</h2><b id="relay">—</b></div>
+            <div class="choices sp"><button id="manual">Manual on</button><button id="off">Switch off</button></div>
+            <p class="sp">Manual on has no timer. Use Heat For for an automatic stop.</p>
+            <div class="line"></div><label class="row">Night mode<input id="night" type="checkbox"></label>
+          </div>
+        </section>
+        <section class="col">
+          <geyser-week-card id="week"></geyser-week-card>
+          <div class="box"><details><summary>Meter &amp; diagnostics</summary><dl id="diagnostics"></dl>
+            <p>Energy is the meter counter since setup. Today resets at local midnight.</p>
+          </details></div>
+          <div class="box" id="service"><details><summary>Controller settings</summary>
+            <p class="sp">Only restart when idle. Always on or Remember last may energize the relay at boot.</p>
+            <div class="choices sp"><button id="restart">Restart</button><button id="safe">Safe mode</button></div>
+            <details class="sp" id="cal"><summary>Meter calibration</summary><p class="warn sp">Changing references affects readings and load detection. Use verified reference values only.</p><div id="refs"></div></details>
+          </details></div>
+        </section></div>`;
+      const whenOpts=["Now","At time","After delay"];
+      const diagnostics={voltage:["Voltage"," V",1],current:["Current"," A",2],frequency:["Grid frequency"," Hz",2],energy:["Energy"," kWh",3],trips:["Overload trips","",0],rssi:["Wi-Fi"," dBm",0],mac:["MAC address"],uptime:["Uptime"],reason:["Restart reason"]};
+      const labelTime=m=>String(Math.floor(m/60)%24).padStart(2,"0")+":"+String(m%60).padStart(2,"0");
+      class Panel extends HTMLElement{
+        constructor(){
+          super();this.attachShadow({mode:"open"}).innerHTML="<style>"+style+"</style>"+body;
+          const e=this.el=id=>this.shadowRoot.getElementById(id);
+          this.state={};this.draft={};this.mode=0;this.busy=false;this.connected=false;
+          this.week=e("week");
+          for(const [key,[title]] of Object.entries(diagnostics)){
+            const dt=document.createElement("dt"),dd=document.createElement("dd");dt.textContent=title;dd.id="d-"+key;e("diagnostics").append(dt,dd);
+          }
+          for(const [key,[title,min,max,step]] of Object.entries(refs)){
+            const row=document.createElement("label");row.className="row sp cal";
+            row.innerHTML=title+'<input type="number" required id="ref-'+key+'" min="'+min+'" max="'+max+'" step="'+step+'"><button type="button" class="tiny">Apply</button>';
+            e("refs").appendChild(row);const f=row.querySelector("input"),b=row.querySelector("button");
+            f.oninput=()=>this.draft[key]=f.value;
+            b.onclick=async ev=>{ev.preventDefault();if(!f.checkValidity()||!this.connected||this.active||this.on)return;
+              if(!confirm("Change "+title+" reference to "+f.value+"? This affects metering."))return;
+              try{b.disabled=true;await this.ensure(key,+f.value);delete this.draft[key];this.message("Reference updated.")}catch{this.message("Reference change unconfirmed.")}finally{this.render()}};
+          }
+          Array.from(e("type").children).forEach((b,i)=>b.onclick=()=>{this.mode=i;this.fields();this.render()});
+          Array.from(e("when").children).forEach((b,i)=>b.onclick=()=>{this.draft.when=whenOpts[i];this.render()});
+          e("minutes").oninput=()=>{this.draft[this.mode?"duration":"limit"]=e("minutes").value;this.render()};
+          for(const key of ["at","delay"])e(key).oninput=()=>{this.draft[key]=e(key).value;this.render()};
+          e("go").onclick=()=>this.run();
+          e("cancel").onclick=()=>this.command("cancel");
+          e("night").onchange=()=>this.command("night",e("night").checked);
+          e("manual").onclick=()=>{if(confirm("Turn on without a timer? The relay stays enabled until switched off."))this.command("relay",true)};
+          e("off").onclick=()=>this.command("relay",false);
+          for(const key of ["safe","restart"])e(key).onclick=()=>{if(confirm("Restart the controller"+(key==="safe"?" in recovery mode":"")+"? Check Power after restart first."))this.command(key)};
+          e("setclock").onclick=()=>{
+            const now=new Date(),date=now.toLocaleString("en-ZA",{timeZone:"Africa/Johannesburg"});
+            if(confirm("Use "+date+" South African time? Check the date and clock before arming weekly windows."))this.command("bootstrap",String(Math.floor(Date.now()/1000)));
+          };
+          this.fields();
+        }
+        getCardSize(){return 17}
+        setConfig(c){
+          this.cfg=c;this.ids={};
+          for(const [key,path] of Object.entries(entities)){
+            const [domain,name]=path.split("/");
+            this.ids[key]=c.entities?.[key]||((domain==="text_sensor"?"sensor":domain)+"."+(c.prefix||"geyser_controller_west")+"_"+name.toLowerCase().replace(/ /g,"_"));
+          }
+          this.el("title").textContent=c.title||"West geyser";
+          this.week.setConfig({plan:this.ids.plan,power:this.ids.powerMode,clock:this.ids.clock});
+          if(this.ha)this.hass=this.ha;
+        }
+        set hass(h){
+          this.ha=h;if(!this.cfg)return;
+          const s={};for(const [key,id] of Object.entries(this.ids))s[key]=h.states[id]?.state;
+          this.state=s;this.connected=has(s.relay)&&has(s.stage)&&h.connected!==false;
+          this.week.hass=h;this.render();
+        }
+        fields(){
+          const e=this.el,mode=this.mode;
+          e("durationName").textContent=mode?"Duration (min)":"Maximum time (min)";
+          e("desc").textContent=mode?"Keep the relay enabled for the full duration, including thermostat pauses.":"After sustained heating, switch off when demand stays low for a minute.";
+          Object.assign(e("minutes"),{min:mode?1:15,max:240,step:mode?1:15,value:""});
+          e("presets").replaceChildren();
+          for(const m of (mode?[15,30,45,60]:[60,90,120,180])){
+            const b=document.createElement("button");b.textContent=m+"m";e("presets").appendChild(b);
+            b.onclick=()=>{this.draft[this.mode?"duration":"limit"]=String(m);e("minutes").value=m;this.render()};
+          }
+        }
+        message(s){this.el("flash").textContent=s}
+        async issue(key,value){
+          const entity_id=this.ids[key],domain=entity_id.split(".")[0];
+          if(!this.connected)throw Error("Controller unavailable.");
+          const service={switch:value?"turn_on":"turn_off",button:"press",number:"set_value",time:"set_value",text:"set_value",select:"select_option"}[domain];
+          const data={entity_id};
+          if(domain==="select")data.option=value;
+          else if(domain==="time")data.time=value;else if(["text","number"].includes(domain))data.value=value;
+          return this.ha.callService(domain,service,data);
+        }
+        async ensure(key,value){
+          const eq=()=>typeof value==="number"?has(this.state[key])&&Math.abs(Number(this.state[key])-value)<.0001:String(this.state[key])===value;
+          if(eq())return;
+          await this.issue(key,value);
+          for(let i=0;i<60;i++){if(eq())return;await new Promise(r=>setTimeout(r,100))}
+          throw Error("Setting not confirmed. No start sent.");
+        }
+        async command(key,value){
+          try{this.message("");await this.issue(key,value);this.message("Command sent. Check controller status.");}
+          catch{this.message("Command unconfirmed. Check the controller before retrying.");this.render()}
+        }
+        async run(){
+          const e=this.el;if(e("go").disabled||this.busy)return;
+          const when=whenOpts[this.whenIndex],mode=this.mode,k=mode?"duration":"limit",n=+e("minutes").value,at=e("at").value+":00",delay=+e("delay").value;
+          this.busy=true;this.message("Checking settings…");this.render();
+          try{
+            await this.ensure(k,n);
+            if(when==="At time")await this.ensure("at",at);
+            if(when==="After delay")await this.ensure("delay",delay);
+            await this.ensure("when",when);
+            if(this.active||this.on||this.state.when!==when||Number(this.state[k])!==n||
+               (when==="At time"&&this.state.at!==at)||(when==="After delay"&&+this.state.delay!==delay))
+              throw Error("Controller settings changed. No start sent.");
+            await this.issue(mode?"timed":"once");
+            this.draft={};this.message("Request sent. Check status above.");
+            for(let i=0;i<30&&!this.active;i++)await new Promise(r=>setTimeout(r,100));
+            this.message(this.active?"":"Start not confirmed. Check the last result before retrying.");
+          }catch(err){this.message(err.message||"Request unconfirmed. Check controller status.")}
+          finally{this.busy=false;this.render()}
+        }
+        render(){
+          const e=this.el,s=this.state,c=this.connected,on=this.on=positive(s.relay),queued=String(s.stage).startsWith("Queued"),active=this.active=c&&s.stage!=="Idle";
+          const disabled=!c||this.busy||active||on,clockOK=/^[A-Za-z]{3} \d\d:\d\d$/.test(s.clock);
+          const field=(id,key)=>{const v=this.draft[key]??s[key],f=e(id);if(this.shadowRoot.activeElement!==f&&has(v)){const val=key==="at"?v.slice(0,5):String(+v);if(f.value!==val)f.value=val}};
+          const put=(id,v)=>{if(e(id).textContent!==v)e(id).textContent=v};
+          put("link",c?(this.cfg.label||"Controller connected"):"Controller unavailable");e("link").classList.toggle("ok",c);
+          put("clock",text(s.clock));put("date",has(s.date)&&s.date!=="Unset"?s.date+" · SAST":"South Africa");
+          put("stage",!c?"Unavailable":active?s.stage:on?"Manual on":"Off");
+          put("subtitle",!c?"Check the connection":(on?"Relay on":"Relay off")+(active&&has(s.left)?" · "+s.left+" min "+(queued?"to start":/^(Timed heating|Weekly schedule)$/.test(s.stage)?"left":"to limit"):""));
+          e("icon").className="badge"+(queued?" pending":on?" live":"");
+          put("watts",format(s.power," W"));put("amps",format(s.current," A",2));put("today",format(s.today," kWh",2));
+          put("result",text(s.result));e("sync").hidden=!(this.cfg.embedded&&c&&s.clock==="Waiting for time");
+          e("cancel").hidden=!active;put("cancel",queued?"Cancel reservation":"Stop now");
+          put("relay",c?(on?"On":"Off"):"—");e("manual").disabled=disabled;e("off").disabled=!c||(!on&&!active);
+          e("night").disabled=!c||!has(s.night);e("night").checked=positive(s.night);
+          const i=this.whenIndex=whenOpts.indexOf(this.draft.when??s.when);
+          const key=this.mode?"duration":"limit";
+          field("minutes",key);field("delay","delay");field("at","at");
+          e("delayRow").hidden=i!==2;e("atRow").hidden=i!==1;
+          for(const id of ["type","when","presets"])Array.from(e(id).children).forEach((b,j)=>{b.disabled=disabled;
+            b.setAttribute("aria-pressed",String(id==="presets"?parseInt(b.textContent)===+e("minutes").value:j===(id==="type"?this.mode:i)))});
+          for(const id of ["minutes","delay","at"])e(id).disabled=disabled;
+          const valid=i>=0&&e("minutes").checkValidity()&&(i!==2||e("delay").checkValidity())&&(i!==1||e("at").checkValidity()&&clockOK);
+          e("go").disabled=disabled||!valid;
+          put("go",this.busy?"Checking…":active?"Run reserved":(i>0?"Queue ":"Start ")+(this.mode?"Heat For":"Heat Once"));
+          const t=clockOK?Number(s.clock.slice(4,6))*60+Number(s.clock.slice(7)):0;
+          const a=e("at").value,clockMin=Number(a.slice(0,2))*60+Number(a.slice(3));
+          const start=i===1?clockMin+(clockMin<=t?1440:0):t+(i===2?+e("delay").value:0);
+          const stamp=m=>(m>=2880?"In 2 days ":m>=1440?"Tomorrow ":"")+labelTime(m);
+          put("summary",!c?"Waiting for controller states.":active?"Cancel the current job before starting another.":on?"Switch the manual relay off to start a timed run.":!valid?i===1&&!clockOK?"Waiting for a valid clock.":"Check the duration and start settings.":!clockOK?"Elapsed timers work without a clock.":stamp(start)+" → "+(this.mode?"off ":"power drop or limit ")+stamp(start+Number(e("minutes").value))+" · SAST");
+          for(const [k,[,unit,dec]] of Object.entries(diagnostics)){
+            const d=e("d-"+k);d.hidden=d.previousElementSibling.hidden=!has(s[k]);put("d-"+k,unit===undefined?text(s[k]):format(s[k],unit,dec));
+          }
+          for(const id of ["restart","safe"]){e(id).disabled=disabled;e(id).hidden=!this.cfg.embedded&&!this.ha.states[this.ids[id]]}
+          let any=false;
+          for(const k of Object.keys(refs)){
+            const f=e("ref-"+k);f.parentElement.hidden=!has(s[k]);if(has(s[k]))any=true;
+            f.disabled=f.nextElementSibling.disabled=disabled;field("ref-"+k,k)
+          }
+          e("cal").hidden=!any;e("service").hidden=!any&&e("restart").hidden&&e("safe").hidden;
+        }
+      }
+      customElements.define(tag,Panel);
+      // Only the embedded page contains esp-app. Loading this module in HA just registers the card.
+      const host=document.querySelector("body > esp-app");
+      if(!host)return;
+      document.title="West geyser";
+      const meta=document.createElement("meta");meta.name="viewport";meta.content="width=device-width,initial-scale=1";
+      const css=document.createElement("style");css.textContent=":root{color-scheme:dark}body{margin:0;background:#101112}west-geyser-panel{display:block;max-width:920px;margin:clamp(12px,4vh,42px) auto;padding:0 12px 18px}";
+      document.head.append(meta,css);
+      const panel=document.createElement(tag);
+      panel.setConfig({embedded:true,label:"Local controller",prefix:"west"});
+      host.replaceWith(panel);
+      const ids=new Map(Object.entries(panel.ids).map(([k,id])=>[id,k]));
+      const keys=new Map(Object.entries(entities).map(([k,path])=>[path,k]));
+      let states={},connected=false,source;
+      function update(){panel.hass={states,connected,callService:post}}
+      function accept(event){
+        let payload;
+        try{payload=JSON.parse(event.data)}catch{return}
+        const key=keys.get(payload.id);if(!key)return;
+        let value=payload.value??payload.state;
+        if(typeof value==="boolean")value=value?"on":"off";
+        states[panel.ids[key]]={state:value==null?"unknown":String(value)};
+        update();
+      }
+      async function post(domain,service,data){
+        const key=ids.get(data.entity_id);
+        if(!key||!connected)throw Error("Controller unavailable.");
+        const [type,name]=entities[key].split("/");
+        if(type!==domain)throw Error("Unexpected entity.");
+        const action={turn_on:"turn_on",turn_off:"turn_off",press:"press",set_value:"set",select_option:"set"}[service];
+        if(!action)throw Error("Unsupported control.");
+        const form=new URLSearchParams();
+        if(service==="select_option")form.set("option",String(data.option));
+        if(service==="set_value")form.set("value",String(type==="time"?data.time:data.value));
+        const signal=new AbortController(),timer=setTimeout(()=>signal.abort(),9000);
+        try{
+          const res=await fetch("/"+type+"/"+encodeURIComponent(name)+"/"+action,{
+            method:"POST",body:form,credentials:"same-origin",mode:"same-origin",
+            cache:"no-store",redirect:"error",signal:signal.signal});
+          if(!res.ok)throw Error("Controller rejected the request ("+res.status+").");
+        }finally{clearTimeout(timer)}
+      }
+      function connect(){
+        if(source)source.close();
+        source=new EventSource("/events");
+        source.onopen=()=>{connected=true;update()};
+        source.addEventListener("state",accept);
+        source.onerror=()=>{connected=false;states={};update()};
+      }
+      update();connect();
+      window.addEventListener("pagehide",()=>source.close());
+      window.addEventListener("pageshow",e=>{if(e.persisted)connect()});
+    })();
