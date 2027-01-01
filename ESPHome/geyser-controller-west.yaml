@@ -385,11 +385,6 @@ web_server:
     username: !secret web_server_username
     password: !secret web_server_password
 
-improv_ble:
-  id: geyser_improv
-  authorizer: relay_button
-  status_indicator: output_status_led
-
 uart:
   id: uart_bus
   tx_pin: ${uart_tx}
@@ -620,7 +615,6 @@ script:
             paused.set_password(str_sprintf("%08x%08x", (unsigned) random_uint32(), (unsigned) random_uint32()));
             radio->set_sta(paused);
           }
-          id(geyser_improv).stop();
           ESP_LOGW("recovery", "Temporary recovery requested. Stay with the controller.");
       - delay: 5min
       # Do not interrupt an upload that started before the window expired.

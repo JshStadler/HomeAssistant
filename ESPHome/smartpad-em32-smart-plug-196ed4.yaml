@@ -162,11 +162,6 @@ captive_portal:
 #     username: !secret web_username
 #     password: !secret web_password
 
-improv_ble:
-  id: plug_improv
-  authorizer: relay_button
-  status_indicator: output_status_led
-
 light:
   platform: status_led
   id: status
@@ -532,7 +527,6 @@ script:
             paused.set_password(str_sprintf("%08x%08x", (unsigned) random_uint32(), (unsigned) random_uint32()));
             radio->set_sta(paused);
           }
-          id(plug_improv).stop();
           ESP_LOGW("recovery", "Temporary recovery requested. Stay with the plug.");
       - delay: 5min
       # Do not interrupt an upload that started before the window expired.
